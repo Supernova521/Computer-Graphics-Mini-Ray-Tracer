@@ -1,0 +1,801 @@
+// ============================================================================
+//  src/viewer_main.cpp  —— 夜航星图室 · OpenGL 3.3 + ImGui 交互展台（步骤 12）
+// ============================================================================
+//  功能
+//  ---------------------------------------------------------------------------
+//  1. 把 CPU 光追的颜色缓冲作为 2D 纹理显示在窗口左侧；
+//  2. 右侧 ImGui 面板提供：镜面开关、IOR、铜环粗糙度、环境旋转、
+//     矩形灯尺寸、像素 spp、灯面样本数、BVH 开关、分辨率缩放、曝光；
+//  3. 渐进式采样：每帧只追踪约 12 毫秒，画面从上往下补齐，达到目标 spp 后停止；
+//  4. 鼠标拖拽旋转、滚轮缩放；拖动时改低分辨率，松开后恢复全分辨率。
+//     拖动过程中不整张重算，窗口保持响应；
+//  5. 改变相机、材质、灯光、几何参数时清空旧累计（避免混入过期样本）。
+//
+//  与离线渲染的关系
+//  ---------------------------------------------------------------------------
+//  它调用与 CLI 完全相同的 Scene / Camera / renderImage，只是把 Film 的
+//  线性结果转成 RGBA8 纹理显示；因此窗口版与离线版画面一致。
+//
+//  构建（见 scripts/build.ps1 -Viewer）
+//      g++ -std=c++17 -O2 -fno-tree-vectorize -Iinclude -Ithird_party
+//          -Ithird_party/imgui -Ithird_party/imgui/backends
+//          src/viewer_main.cpp src/stb_image_impl.cpp
+//          third_party/imgui/imgui.cpp ...
+//          third_party/lib/glfw3.dll third_party/lib/glew32.dll
+//          -lopengl32 -lgdi32 -o build/viewer.exe
+// ============================================================================
+
+#include "rt/film.h"
+#include "rt/integrator.h"
+#include "rt/night_scene.h"
+
+#include <GL/glew.h>
+#include <GLFW/glfw3.h>
+
+#include "imgui.h"
+#include "imgui_impl_glfw.h"
+#include "imgui_impl_opengl3.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+// ---------------------------------------------------------------------------
+//  程序参数
+// ---------------------------------------------------------------------------
+struct Options {
+  bool smoke = false;         // 自动跑若干帧后退出（用于无显示器验证）
+  bool hidden = false;        // 隐藏窗口
+  int frames = 8;             // smoke 模式帧数
+  std::string screenshot;     // 截图输出（PPM）
+};
+
+Options g_options;
+
+// 把命令行参数解析成 Options。
+Options parseOptions(int argc, char **argv) {
+  Options o;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--smoke") == 0) {
+      o.smoke = true;
+    } else if (std::strcmp(argv[i], "--hidden") == 0) {
+      o.hidden = true;
+    } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+      o.frames = std::max(1, std::atoi(argv[++i]));
+    } else if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
+      o.screenshot = argv[++i];
+    }
+  }
+  return o;
+}
+
+// ---------------------------------------------------------------------------
+//  Viewer：窗口、场景、渐进缓冲与 ImGui 状态
+// ---------------------------------------------------------------------------
+class Viewer {
+ public:
+  Viewer() = default;
+
+  bool initialize();
+  void shutdown();
+  void run();
+
+ private:
+  // ---- 窗口 / OpenGL ----
+  GLFWwindow *window_ = nullptr;
+  GLuint texture_ = 0;
+  int windowWidth_ = 1400;
+  int windowHeight_ = 820;
+
+  // ---- 场景 ----
+  rt::SceneSetup setup_;
+  rt::RenderSettings settings_;
+  rt::EnvironmentMap env_;
+  bool envLoaded_ = false;
+  std::string envPath_ = "assets/studio_small_01_1k.hdr";
+
+  // 面光源基准（用于尺寸缩放时保持总功率）。
+  glm::vec3 areaBaseU_{1.0f};
+  glm::vec3 areaBaseV_{1.0f};
+  glm::vec3 areaCenter_{0.0f};
+  float areaPower_ = 1000.0f;
+  glm::vec3 areaColor_{1.0f};
+
+  // ---- 相机轨道 ----
+  glm::vec3 target_{0.0f, 1.14f, -0.05f};
+  float yaw_ = 0.0f;
+  float pitch_ = 0.0f;
+  float distance_ = 6.36f;
+  float baseYaw_ = 0.0f;
+  float basePitch_ = 0.0f;
+  float baseDistance_ = 6.36f;
+  glm::vec3 baseTarget_{0.0f, 1.14f, -0.05f};
+
+  // ---- 渐进采样 ----
+  rt::Film accum_;             // 线性累加
+  int samples_ = 0;
+  int targetSpp_ = 12;
+  int baseWidth_ = 960;
+  int baseHeight_ = 540;
+  int resolutionPercent_ = 55;
+  int areaSamples_ = 4;
+  float exposure_ = 1.15f;
+  double lastPassMs_ = 0.0;
+  // 当前这一轮样本画到哪一行。每帧只前进一个时间片，画完才并入 accum_。
+  rt::Film pass_;
+  int passRow_ = 0;
+  double sampleMs_ = 0.0;
+  double rowCostMs_ = 1.5;
+  bool viewDirty_ = false;
+
+  // ---- 开关 / 参数 ----
+  bool useMirror_ = true;
+  bool useBvh_ = true;
+  bool useArea_ = true;
+  float ior_ = 1.5f;
+  float ringRoughness_ = 0.30f;
+  float envRotation_ = 0.0f;
+  float lightScale_ = 1.0f;
+
+  // ---- 交互 ----
+  bool rotating_ = false;
+  bool previewMode_ = false;
+  std::vector<unsigned char> rgba_;
+
+  // 当前渲染分辨率。
+  int renderWidth() const {
+    return std::max(160, baseWidth_ * resolutionPercent_ / 100);
+  }
+  int renderHeight() const {
+    return std::max(90, baseHeight_ * resolutionPercent_ / 100);
+  }
+
+  void initCamera();
+  void applyCamera();
+  void resetCamera();
+
+  void applySceneParameters();
+  void applyLightSize();
+  void buildBvh(bool enable);
+
+  void resetAccumulation();
+  void renderOnePass();
+  void renderTimeSlice(bool publish);
+  void updateTexture();
+  void saveScreenshot(const std::string &path);
+
+  void drawUI();
+  void updateCameraDrag();
+};
+
+// ---------------------------------------------------------------------------
+//  初始化
+// ---------------------------------------------------------------------------
+bool Viewer::initialize() {
+  glfwSetErrorCallback([](int code, const char *desc) {
+    std::fprintf(stderr, "GLFW error %d: %s\n", code, desc);
+  });
+  if (!glfwInit()) {
+    std::fprintf(stderr, "GLFW init failed\n");
+    return false;
+  }
+
+  glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+  glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+  glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+  if (g_options.hidden || g_options.smoke) {
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+  }
+
+  window_ = glfwCreateWindow(windowWidth_, windowHeight_,
+                             "Night Chart Room - Mini Ray Tracer", nullptr,
+                             nullptr);
+  if (!window_) {
+    std::fprintf(stderr, "GLFW window creation failed\n");
+    glfwTerminate();
+    return false;
+  }
+  glfwMakeContextCurrent(window_);
+  glfwSwapInterval(1);
+
+  glewExperimental = GL_TRUE;
+  const GLenum glewStatus = glewInit();
+  if (glewStatus != GLEW_OK) {
+    std::fprintf(stderr, "GLEW init failed: %s\n",
+                 reinterpret_cast<const char *>(
+                     glewGetErrorString(glewStatus)));
+    glfwDestroyWindow(window_);
+    glfwTerminate();
+    return false;
+  }
+  while (glGetError() != GL_NO_ERROR) {
+  }
+
+  std::printf("OpenGL: %s\n",
+              reinterpret_cast<const char *>(glGetString(GL_VERSION)));
+
+  // ImGui。
+  IMGUI_CHECKVERSION();
+  ImGui::CreateContext();
+  ImGuiIO &io = ImGui::GetIO();
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+  ImGui::StyleColorsDark();
+  ImGui::GetStyle().WindowRounding = 0.0f;
+  ImGui_ImplGlfw_InitForOpenGL(window_, true);
+  ImGui_ImplOpenGL3_Init("#version 330");
+
+  // 纹理。
+  glGenTextures(1, &texture_);
+  glBindTexture(GL_TEXTURE_2D, texture_);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  const unsigned char placeholder[4] = {0, 0, 0, 255};
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA,
+               GL_UNSIGNED_BYTE, placeholder);
+
+  // 场景。
+  setup_ = rt::makeNightScene(1.5f, 0.30f);
+
+  // 环境。
+  std::string envError;
+  if (env_.load(envPath_, envError)) {
+    envLoaded_ = true;
+    setup_.scene.environment = env_;
+    setup_.scene.hasEnvironment = true;
+    setup_.scene.environmentIntensity = 0.75f;
+    std::printf("environment loaded: %dx%d\n", env_.width, env_.height);
+  } else {
+    std::fprintf(stderr, "warning: %s\n", envError.c_str());
+  }
+
+  // 面光源基准。
+  areaBaseU_ = setup_.scene.areaLight.edgeU;
+  areaBaseV_ = setup_.scene.areaLight.edgeV;
+  areaCenter_ = setup_.scene.areaLight.center();
+  areaPower_ = setup_.scene.areaLightPower;
+  areaColor_ = setup_.scene.areaLightColor;
+
+  // 灯光/材质/BVH。
+  applySceneParameters();
+  buildBvh(true);
+
+  // 相机。
+  initCamera();
+  resetAccumulation();
+
+  std::printf("scene primitives: %zu, BVH nodes: %zu (%.2f ms)\n",
+              setup_.scene.primitives.size(), setup_.scene.bvh.nodeCount(),
+              setup_.scene.bvhBuildMs);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+//  相机
+// ---------------------------------------------------------------------------
+void Viewer::initCamera() {
+  target_ = setup_.camera.target;
+  const glm::vec3 off = setup_.camera.position - target_;
+  distance_ = glm::length(off);
+  yaw_ = std::atan2(off.x, off.z);
+  pitch_ = std::asin(glm::clamp(off.y / std::max(distance_, 1e-4f),
+                                -1.0f, 1.0f));
+  baseYaw_ = yaw_;
+  basePitch_ = pitch_;
+  baseDistance_ = distance_;
+  baseTarget_ = target_;
+  applyCamera();
+}
+
+void Viewer::applyCamera() {
+  setup_.camera = rt::Camera::orbit(target_, distance_, glm::degrees(yaw_),
+                                    glm::degrees(pitch_), 31.0f);
+  setup_.camera.setViewport(renderWidth(), renderHeight());
+}
+
+void Viewer::resetCamera() {
+  target_ = baseTarget_;
+  yaw_ = baseYaw_;
+  pitch_ = basePitch_;
+  distance_ = baseDistance_;
+  applyCamera();
+  resetAccumulation();
+}
+
+// ---------------------------------------------------------------------------
+//  参数应用
+// ---------------------------------------------------------------------------
+void Viewer::applySceneParameters() {
+  // 材质按名字查找：避免每次滑条变化都重建 4 万图元。
+  for (rt::Material &m : setup_.scene.materials) {
+    if (m.name == "glass-sphere") {
+      m.ior = ior_;
+    } else if (m.name == "ring-brass") {
+      m.roughness = ringRoughness_;
+    }
+  }
+
+  settings_.enableMirror = useMirror_;
+  settings_.enableGlass = true;
+  settings_.enableAreaLight = useArea_;
+  settings_.areaLightSamples = std::max(1, areaSamples_);
+  settings_.enablePointLights = true;
+  settings_.enableEnvironment = envLoaded_;
+  settings_.envRotationDeg = envRotation_;
+  settings_.maxDepth = 6;
+  const unsigned cores = std::thread::hardware_concurrency();
+  settings_.threads = cores == 0 ? 4 : static_cast<int>(cores);
+  settings_.seed = 2026;
+
+  // 面光源模式下关闭同位置主点光；点光模式则启用。
+  setup_.scene.areaLight.enabled = useArea_;
+  if (setup_.scene.mainPointLightIndex >= 0) {
+    setup_.scene.pointLights[static_cast<size_t>(
+                                 setup_.scene.mainPointLightIndex)]
+        .enabled = !useArea_;
+  }
+
+  setup_.scene.useBvh = useBvh_ && setup_.scene.bvh.valid();
+  applyLightSize();
+}
+
+void Viewer::applyLightSize() {
+  rt::RectLight &light = setup_.scene.areaLight;
+  light.edgeU = areaBaseU_ * lightScale_;
+  light.edgeV = areaBaseV_ * lightScale_;
+  light.corner = areaCenter_ - 0.5f * (light.edgeU + light.edgeV);
+  light.setTotalPower(areaPower_, areaColor_);
+}
+
+void Viewer::buildBvh(bool enable) {
+  if (enable) {
+    setup_.scene.buildBvh(6);
+    useBvh_ = true;
+  } else {
+    setup_.scene.useBvh = false;
+    useBvh_ = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  渐进采样
+// ---------------------------------------------------------------------------
+void Viewer::resetAccumulation() {
+  const int w = previewMode_ ? std::max(160, renderWidth() / 3)
+                             : renderWidth();
+  const int h = previewMode_ ? std::max(90, renderHeight() / 3)
+                             : renderHeight();
+  accum_.resize(w, h);
+  accum_.clear();
+  pass_.resize(w, h);
+  pass_.clear();
+  samples_ = 0;
+  passRow_ = 0;
+  sampleMs_ = 0.0;
+  settings_.width = w;
+  settings_.height = h;
+  setup_.camera.setViewport(w, h);
+}
+
+void Viewer::renderOnePass() {
+  const int target = previewMode_ ? 4 : targetSpp_;
+  if (samples_ >= target) {
+    return;
+  }
+
+  settings_.width = accum_.width;
+  settings_.height = accum_.height;
+  settings_.spp = 1;
+  settings_.sampleOffset = samples_;
+  settings_.areaLightSamples = previewMode_ ? 1 : std::max(1, areaSamples_);
+
+  rt::Film pass(accum_.width, accum_.height);
+  rt::RenderStats stats;
+  const auto t0 = std::chrono::high_resolution_clock::now();
+  rt::renderImage(setup_.scene, setup_.camera, settings_, pass, stats);
+  const auto t1 = std::chrono::high_resolution_clock::now();
+  lastPassMs_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  for (int y = 0; y < accum_.height; ++y) {
+    for (int x = 0; x < accum_.width; ++x) {
+      accum_.at(x, y) += pass.at(x, y);
+    }
+  }
+  ++samples_;
+  updateTexture();
+}
+
+// 交互时每帧只追一个时间片。整张图仍是原来的样本，只是不再一次占满窗口线程。
+void Viewer::renderTimeSlice(bool publish) {
+  const int target = previewMode_ ? 4 : targetSpp_;
+  if (samples_ >= target || accum_.height <= 0) {
+    return;
+  }
+
+  settings_.width = accum_.width;
+  settings_.height = accum_.height;
+  settings_.spp = 1;
+  settings_.sampleOffset = samples_;
+  settings_.areaLightSamples = previewMode_ ? 1 : std::max(1, areaSamples_);
+  if (pass_.width != accum_.width || pass_.height != accum_.height) {
+    pass_.resize(accum_.width, accum_.height);
+    pass_.clear();
+    passRow_ = 0;
+  }
+
+  const double budgetMs = previewMode_ ? 20.0 : 12.0;
+  const auto t0 = std::chrono::high_resolution_clock::now();
+  while (passRow_ < accum_.height) {
+    const double elapsed = std::chrono::duration<double, std::milli>(
+                               std::chrono::high_resolution_clock::now() - t0)
+                               .count();
+    if (elapsed >= budgetMs && passRow_ > 0) {
+      break;
+    }
+    const int remaining = accum_.height - passRow_;
+    int rows = static_cast<int>((budgetMs - elapsed) / std::max(0.05, rowCostMs_));
+    rows = std::max(1, std::min(remaining, std::min(rows, 32)));
+
+    rt::RenderStats stats;
+    const auto bandStart = std::chrono::high_resolution_clock::now();
+    rt::renderImageRows(setup_.scene, setup_.camera, settings_, pass_, passRow_,
+                        passRow_ + rows, stats);
+    const double bandMs = std::chrono::duration<double, std::milli>(
+                              std::chrono::high_resolution_clock::now() - bandStart)
+                              .count();
+    rowCostMs_ = std::max(0.02, bandMs / static_cast<double>(rows));
+    sampleMs_ += bandMs;
+    lastPassMs_ = sampleMs_;
+    passRow_ += rows;
+    if (bandMs >= budgetMs) {
+      break;
+    }
+  }
+
+  if (passRow_ >= accum_.height) {
+    for (int y = 0; y < accum_.height; ++y) {
+      for (int x = 0; x < accum_.width; ++x) {
+        accum_.at(x, y) += pass_.at(x, y);
+      }
+    }
+    pass_.clear();
+    passRow_ = 0;
+    ++samples_;
+    sampleMs_ = 0.0;
+  }
+  if (publish) {
+    updateTexture();
+  }
+}
+
+void Viewer::updateTexture() {
+  const bool partial = passRow_ > 0;
+  if (samples_ <= 0 && !partial) {
+    return;
+  }
+  const int w = accum_.width;
+  const int h = accum_.height;
+  rgba_.resize(static_cast<size_t>(w) * h * 4);
+
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      glm::vec3 c = accum_.at(x, y);
+      int n = samples_;
+      if (partial && y < passRow_) {
+        c += pass_.at(x, y);
+        ++n;
+      }
+      if (n <= 0) {
+        const size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+        rgba_[idx + 0] = 0;
+        rgba_[idx + 1] = 0;
+        rgba_[idx + 2] = 0;
+        rgba_[idx + 3] = 255;
+        continue;
+      }
+      c *= 1.0f / static_cast<float>(n);
+      c = rt::sanitizeColor(c) * exposure_;
+      c = rt::toneMapACES(c);
+      c = rt::linearToSRGB(c);
+      const size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+      rgba_[idx + 0] = rt::toByte(c.r);
+      rgba_[idx + 1] = rt::toByte(c.g);
+      rgba_[idx + 2] = rt::toByte(c.b);
+      rgba_[idx + 3] = 255;
+    }
+  }
+
+  glBindTexture(GL_TEXTURE_2D, texture_);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+               GL_UNSIGNED_BYTE, rgba_.data());
+}
+
+void Viewer::saveScreenshot(const std::string &path) {
+  if (samples_ <= 0) {
+    return;
+  }
+  rt::Film avg(accum_.width, accum_.height);
+  const float inv = 1.0f / static_cast<float>(samples_);
+  for (int y = 0; y < avg.height; ++y) {
+    for (int x = 0; x < avg.width; ++x) {
+      avg.at(x, y) = accum_.at(x, y) * inv;
+    }
+  }
+  if (avg.savePPM(path, exposure_, rt::ToneMapMode::ACES)) {
+    std::printf("saved %s (%dx%d, %d spp)\n", path.c_str(), avg.width,
+                avg.height, samples_);
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  相机拖拽 / 滚轮
+// ---------------------------------------------------------------------------
+void Viewer::updateCameraDrag() {
+  ImGuiIO &io = ImGui::GetIO();
+  if (!ImGui::IsItemHovered()) {
+    return;
+  }
+  // 滚轮缩放。
+  if (std::fabs(io.MouseWheel) > 0.01f) {
+    distance_ = glm::clamp(distance_ * std::pow(1.12f, -io.MouseWheel), 3.0f,
+                           14.0f);
+    applyCamera();
+    viewDirty_ = true;
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  UI
+// ---------------------------------------------------------------------------
+void Viewer::drawUI() {
+  ImGuiIO &io = ImGui::GetIO();
+  ImGui::SetNextWindowPos(ImVec2(0, 0));
+  ImGui::SetNextWindowSize(ImVec2(static_cast<float>(windowWidth_),
+                                   static_cast<float>(windowHeight_)));
+  ImGui::Begin("Night Chart Room", nullptr,
+               ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                   ImGuiWindowFlags_NoBringToFrontOnFocus);
+
+  const float panelWidth = 360.0f;
+  const float available = ImGui::GetContentRegionAvail().x;
+  const float imageWidth = std::max(320.0f, available - panelWidth - 12.0f);
+  const float imageHeight = ImGui::GetContentRegionAvail().y;
+
+  // ---------------- 左：图像 ----------------
+  ImGui::BeginChild("image", ImVec2(imageWidth, imageHeight), false,
+                    ImGuiWindowFlags_NoScrollbar);
+  {
+    const float aspect = static_cast<float>(accum_.width) /
+                         static_cast<float>(std::max(1, accum_.height));
+    float drawW = ImGui::GetContentRegionAvail().x;
+    float drawH = drawW / aspect;
+    const float maxH = ImGui::GetContentRegionAvail().y - 8.0f;
+    if (drawH > maxH) {
+      drawH = maxH;
+      drawW = drawH * aspect;
+    }
+    ImGui::SetCursorPosX((ImGui::GetContentRegionAvail().x - drawW) * 0.5f);
+    ImGui::Image((ImTextureID)(intptr_t)texture_, ImVec2(drawW, drawH));
+    updateCameraDrag();
+
+    // 鼠标在图像上拖拽旋转。
+    if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
+      rotating_ = true;
+      previewMode_ = true;
+      viewDirty_ = true;
+    }
+    if (rotating_) {
+      if (ImGui::IsMouseDown(0)) {
+        const ImVec2 delta = io.MouseDelta;
+        if (std::fabs(delta.x) > 0.0f || std::fabs(delta.y) > 0.0f) {
+          yaw_ -= delta.x * 0.005f;
+          pitch_ = glm::clamp(pitch_ + delta.y * 0.004f, -0.45f, 1.25f);
+          applyCamera();
+          viewDirty_ = true;
+        }
+      } else {
+        rotating_ = false;
+        previewMode_ = false;
+        viewDirty_ = true;
+      }
+    }
+
+    // 状态行。
+    ImGui::SetCursorPosY(ImGui::GetContentRegionMax().y - 24.0f);
+    ImGui::Text("samples %d/%d   %dx%d   pass %.1f ms   prims %zu", samples_,
+                previewMode_ ? 4 : targetSpp_, accum_.width, accum_.height,
+                lastPassMs_, setup_.scene.primitives.size());
+  }
+  ImGui::EndChild();
+
+  ImGui::SameLine();
+
+  // ---------------- 右：控制面板 ----------------
+  ImGui::BeginChild("controls", ImVec2(panelWidth, imageHeight), true);
+  {
+    ImGui::TextUnformatted("Night Chart Room");
+    ImGui::Separator();
+    ImGui::TextWrapped(
+        "Drag image to orbit; wheel to zoom. Changes reset accumulation.");
+
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Optics");
+    bool changed = false;
+    changed |= ImGui::Checkbox("Mirror", &useMirror_);
+    changed |= ImGui::SliderFloat("IOR", &ior_, 1.0f, 2.0f, "%.2f");
+    changed |= ImGui::SliderFloat("Ring roughness", &ringRoughness_, 0.05f,
+                                  0.80f, "%.2f");
+
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Lighting");
+    changed |= ImGui::Checkbox("Area light", &useArea_);
+    changed |= ImGui::SliderFloat("Light size", &lightScale_, 0.4f, 2.5f,
+                                  "%.2f x");
+    changed |= ImGui::SliderInt("Light samples M", &areaSamples_, 1, 32);
+    changed |= ImGui::SliderFloat("Env rotation", &envRotation_, -180.0f,
+                                  180.0f, "%.0f deg");
+
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Sampling");
+    changed |= ImGui::SliderInt("Pixel spp", &targetSpp_, 1, 64);
+    changed |= ImGui::SliderInt("Resolution %", &resolutionPercent_, 25, 100);
+    changed |= ImGui::Checkbox("BVH", &useBvh_);
+    if (ImGui::SliderFloat("Exposure", &exposure_, 0.3f, 3.0f, "%.2f")) {
+      updateTexture();
+    }
+
+    if (changed) {
+      applySceneParameters();
+      if (useBvh_) {
+        // 已经建过树则只切开关；否则建树。
+        if (!setup_.scene.bvh.valid()) {
+          buildBvh(true);
+        }
+        setup_.scene.useBvh = true;
+      } else {
+        setup_.scene.useBvh = false;
+      }
+      applyCamera();
+      resetAccumulation();
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    if (ImGui::Button("Reset camera")) {
+      resetCamera();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset accumulation")) {
+      resetAccumulation();
+    }
+    if (ImGui::Button("Save screenshot")) {
+      saveScreenshot("../renders/viewer_screenshot.ppm");
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Text("BVH nodes: %zu", setup_.scene.bvh.nodeCount());
+    ImGui::Text("BVH build: %.2f ms", setup_.scene.bvhBuildMs);
+    ImGui::Text("Environment: %s", envLoaded_ ? "HDR" : "off");
+    ImGui::Text("FPS: %.1f", io.Framerate);
+    ImGui::Text("Backend: %s", useBvh_ ? "BVH" : "brute force");
+  }
+  ImGui::EndChild();
+
+  ImGui::End();
+}
+
+// ---------------------------------------------------------------------------
+//  主循环
+// ---------------------------------------------------------------------------
+void Viewer::run() {
+  int frame = 0;
+  while (!glfwWindowShouldClose(window_)) {
+    glfwPollEvents();
+
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+
+    drawUI();
+
+    // 相机变化只在这一帧开始时清空一次。拖动中保留上一张画面，避免每动一下就整张重算。
+    bool publish = true;
+    if (viewDirty_) {
+      resetAccumulation();
+      viewDirty_ = false;
+      publish = false;
+    }
+
+    // 隐藏验收仍逐帧画完整样本。交互时每帧只追一个时间片。
+    if (g_options.smoke) {
+      if ((!previewMode_ && samples_ < targetSpp_) ||
+          (previewMode_ && samples_ < 4)) {
+        renderOnePass();
+      }
+    } else {
+      renderTimeSlice(publish);
+    }
+
+    ImGui::Render();
+
+    int fbW = 0;
+    int fbH = 0;
+    glfwGetFramebufferSize(window_, &fbW, &fbH);
+    glViewport(0, 0, fbW, fbH);
+    glClearColor(0.02f, 0.025f, 0.035f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+    ++frame;
+    if (g_options.smoke) {
+      if (frame >= g_options.frames) {
+        // 从默认帧缓冲读取 RGBA，并翻转成 PPM 的自上而下行序。
+        std::vector<unsigned char> pixels(
+            static_cast<size_t>(fbW) * fbH * 3);
+        std::vector<unsigned char> raw(static_cast<size_t>(fbW) * fbH * 4);
+        glReadPixels(0, 0, fbW, fbH, GL_RGBA, GL_UNSIGNED_BYTE, raw.data());
+        for (int y = 0; y < fbH; ++y) {
+          for (int x = 0; x < fbW; ++x) {
+            const size_t src =
+                (static_cast<size_t>(fbH - 1 - y) * fbW + x) * 4;
+            const size_t dst = (static_cast<size_t>(y) * fbW + x) * 3;
+            pixels[dst + 0] = raw[src + 0];
+            pixels[dst + 1] = raw[src + 1];
+            pixels[dst + 2] = raw[src + 2];
+          }
+        }
+        const std::string path = g_options.screenshot.empty()
+                                     ? "../renders/viewer_smoke.ppm"
+                                     : g_options.screenshot;
+        std::ofstream out(path, std::ios::binary);
+        out << "P6\n" << fbW << " " << fbH << "\n255\n";
+        out.write(reinterpret_cast<const char *>(pixels.data()),
+                  static_cast<std::streamsize>(pixels.size()));
+        std::printf("viewer smoke screenshot: %s (%dx%d)\n", path.c_str(),
+                    fbW, fbH);
+        break;
+      }
+    }
+    glfwSwapBuffers(window_);
+  }
+}
+
+void Viewer::shutdown() {
+  if (texture_) {
+    glDeleteTextures(1, &texture_);
+    texture_ = 0;
+  }
+  ImGui_ImplOpenGL3_Shutdown();
+  ImGui_ImplGlfw_Shutdown();
+  ImGui::DestroyContext();
+  if (window_) {
+    glfwDestroyWindow(window_);
+    window_ = nullptr;
+  }
+  glfwTerminate();
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+  g_options = parseOptions(argc, argv);
+
+  Viewer viewer;
+  if (!viewer.initialize()) {
+    return 1;
+  }
+  viewer.run();
+  viewer.shutdown();
+  return 0;
+}

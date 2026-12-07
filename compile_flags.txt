@@ -1,0 +1,13 @@
+--target=x86_64-w64-windows-gnu
+-std=c++17
+-IC:/Users/26654/Desktop/C++/copmuter_graphics/project/raytracer/include
+-IC:/Users/26654/Desktop/C++/copmuter_graphics/project/raytracer/third_party
+-IC:/Users/26654/Desktop/C++/copmuter_graphics/project/raytracer/third_party/imgui
+-IC:/Users/26654/Desktop/C++/copmuter_graphics/project/raytracer/third_party/imgui/backends
+-isystemC:/msys64/ucrt64/include/c++/15.2.0
+-isystemC:/msys64/ucrt64/include/c++/15.2.0/x86_64-w64-mingw32
+-isystemC:/msys64/ucrt64/include/c++/15.2.0/backward
+-isystemC:/msys64/ucrt64/include
+-Wno-pragma-once-outside-header
+-Wno-unused-function
+-D_CRT_SECURE_NO_WARNINGS
