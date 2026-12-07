@@ -1,2 +1,4 @@
 raytracer/build/
 raytracer/imgui.ini
+**/__pycache__/
+*.pyc
