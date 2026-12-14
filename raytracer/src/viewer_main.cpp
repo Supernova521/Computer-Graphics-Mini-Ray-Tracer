@@ -148,6 +148,7 @@ class Viewer {
   // ---- 交互 ----
   bool rotating_ = false;
   bool previewMode_ = false;
+  double nextPreviewTime_ = 0.0;
   std::vector<unsigned char> rgba_;
 
   // 当前渲染分辨率。
@@ -168,7 +169,8 @@ class Viewer {
 
   void resetAccumulation();
   void renderOnePass();
-  void renderTimeSlice(bool publish);
+  void renderTimeSlice();
+  void renderInteractiveFrame(double now);
   void updateTexture();
   void saveScreenshot(const std::string &path);
 
@@ -370,10 +372,10 @@ void Viewer::buildBvh(bool enable) {
 //  渐进采样
 // ---------------------------------------------------------------------------
 void Viewer::resetAccumulation() {
-  const int w = previewMode_ ? std::max(160, renderWidth() / 3)
-                             : renderWidth();
-  const int h = previewMode_ ? std::max(90, renderHeight() / 3)
-                             : renderHeight();
+  const int w = previewMode_ ? std::min(96, renderWidth()) : renderWidth();
+  const int h = previewMode_
+                    ? std::max(1, renderHeight() * w / renderWidth())
+                    : renderHeight();
   accum_.resize(w, h);
   accum_.clear();
   pass_.resize(w, h);
@@ -415,7 +417,7 @@ void Viewer::renderOnePass() {
 }
 
 // 交互时每帧只追一个时间片。整张图仍是原来的样本，只是不再一次占满窗口线程。
-void Viewer::renderTimeSlice(bool publish) {
+void Viewer::renderTimeSlice() {
   const int target = previewMode_ ? 4 : targetSpp_;
   if (samples_ >= target || accum_.height <= 0) {
     return;
@@ -472,9 +474,25 @@ void Viewer::renderTimeSlice(bool publish) {
     ++samples_;
     sampleMs_ = 0.0;
   }
-  if (publish) {
-    updateTexture();
+  updateTexture();
+}
+
+void Viewer::renderInteractiveFrame(double now) {
+  if (viewDirty_) {
+    if (previewMode_ && now < nextPreviewTime_) {
+      // 相机已经变化，等待下一次预览时保留上一张完整图。
+      return;
+    }
+    resetAccumulation();
+    viewDirty_ = false;
+    if (previewMode_) {
+      // 完整渲染一个低分辨率样本，避免每次移动都丢弃未完成的行。
+      nextPreviewTime_ = now + 0.08;
+      renderOnePass();
+      return;
+    }
   }
+  renderTimeSlice();
 }
 
 void Viewer::updateTexture() {
@@ -592,6 +610,7 @@ void Viewer::drawUI() {
     if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
       rotating_ = true;
       previewMode_ = true;
+      nextPreviewTime_ = 0.0;
       viewDirty_ = true;
     }
     if (rotating_) {
@@ -709,22 +728,18 @@ void Viewer::run() {
 
     drawUI();
 
-    // 相机变化只在这一帧开始时清空一次。拖动中保留上一张画面，避免每动一下就整张重算。
-    bool publish = true;
-    if (viewDirty_) {
-      resetAccumulation();
-      viewDirty_ = false;
-      publish = false;
-    }
-
     // 隐藏验收仍逐帧画完整样本。交互时每帧只追一个时间片。
     if (g_options.smoke) {
+      if (viewDirty_) {
+        resetAccumulation();
+        viewDirty_ = false;
+      }
       if ((!previewMode_ && samples_ < targetSpp_) ||
           (previewMode_ && samples_ < 4)) {
         renderOnePass();
       }
     } else {
-      renderTimeSlice(publish);
+      renderInteractiveFrame(glfwGetTime());
     }
 
     ImGui::Render();
