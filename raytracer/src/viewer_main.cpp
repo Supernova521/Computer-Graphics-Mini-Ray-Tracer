@@ -6,9 +6,8 @@
 //  1. 把 CPU 光追的颜色缓冲作为 2D 纹理显示在窗口左侧；
 //  2. 右侧 ImGui 面板提供：镜面开关、IOR、铜环粗糙度、环境旋转、
 //     矩形灯尺寸、像素 spp、灯面样本数、BVH 开关、分辨率缩放、曝光；
-//  3. 渐进式采样：每帧只追踪约 12 毫秒，画面从上往下补齐，达到目标 spp 后停止；
-//  4. 鼠标拖拽旋转、滚轮缩放；拖动时改低分辨率，松开后恢复全分辨率。
-//     拖动过程中不整张重算，窗口保持响应；
+//  3. 渐进式采样：后台逐 pass 渲染，UI 线程负责事件和显示；
+//  4. 鼠标拖拽旋转、滚轮缩放；拖动时低分辨率快速预览，松开后恢复全分辨率；
 //  5. 改变相机、材质、灯光、几何参数时清空旧累计（避免混入过期样本）。
 //
 //  与离线渲染的关系
@@ -43,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -129,12 +129,20 @@ class Viewer {
   int areaSamples_ = 4;
   float exposure_ = 1.15f;
   double lastPassMs_ = 0.0;
-  // 当前这一轮样本画到哪一行。每帧只前进一个时间片，画完才并入 accum_。
-  rt::Film pass_;
-  int passRow_ = 0;
-  double sampleMs_ = 0.0;
-  double rowCostMs_ = 1.5;
   bool viewDirty_ = false;
+
+  struct BackgroundPass {
+    rt::Film film;
+    double milliseconds = 0.0;
+    uint64_t generation = 0;
+  };
+  std::future<BackgroundPass> backgroundPass_;
+  bool backgroundPassPending_ = false;
+  bool sceneDirty_ = false;
+  bool previewPending_ = false;
+  std::atomic<bool> cancel_{false};
+  int previewUpdates_ = 0;
+  uint64_t accumulationGeneration_ = 0;
 
   // ---- 开关 / 参数 ----
   bool useMirror_ = true;
@@ -169,8 +177,9 @@ class Viewer {
 
   void resetAccumulation();
   void renderOnePass();
-  void renderTimeSlice();
   void renderInteractiveFrame(double now);
+  void launchBackgroundPass();
+  void collectBackgroundPass(bool wait = false);
   void updateTexture();
   void saveScreenshot(const std::string &path);
 
@@ -372,17 +381,15 @@ void Viewer::buildBvh(bool enable) {
 //  渐进采样
 // ---------------------------------------------------------------------------
 void Viewer::resetAccumulation() {
+  cancel_.store(true);
+  ++accumulationGeneration_;
   const int w = previewMode_ ? std::min(96, renderWidth()) : renderWidth();
   const int h = previewMode_
                     ? std::max(1, renderHeight() * w / renderWidth())
                     : renderHeight();
   accum_.resize(w, h);
   accum_.clear();
-  pass_.resize(w, h);
-  pass_.clear();
   samples_ = 0;
-  passRow_ = 0;
-  sampleMs_ = 0.0;
   settings_.width = w;
   settings_.height = h;
   setup_.camera.setViewport(w, h);
@@ -416,88 +423,95 @@ void Viewer::renderOnePass() {
   updateTexture();
 }
 
-// 交互时每帧只追一个时间片。整张图仍是原来的样本，只是不再一次占满窗口线程。
-void Viewer::renderTimeSlice() {
-  const int target = previewMode_ ? 4 : targetSpp_;
-  if (samples_ >= target || accum_.height <= 0) {
-    return;
-  }
-
-  settings_.width = accum_.width;
-  settings_.height = accum_.height;
-  settings_.spp = 1;
-  settings_.sampleOffset = samples_;
-  settings_.areaLightSamples = previewMode_ ? 1 : std::max(1, areaSamples_);
-  if (pass_.width != accum_.width || pass_.height != accum_.height) {
-    pass_.resize(accum_.width, accum_.height);
-    pass_.clear();
-    passRow_ = 0;
-  }
-
-  const double budgetMs = previewMode_ ? 20.0 : 12.0;
-  const auto t0 = std::chrono::high_resolution_clock::now();
-  while (passRow_ < accum_.height) {
-    const double elapsed = std::chrono::duration<double, std::milli>(
-                               std::chrono::high_resolution_clock::now() - t0)
-                               .count();
-    if (elapsed >= budgetMs && passRow_ > 0) {
-      break;
-    }
-    const int remaining = accum_.height - passRow_;
-    int rows = static_cast<int>((budgetMs - elapsed) / std::max(0.05, rowCostMs_));
-    rows = std::max(1, std::min(remaining, std::min(rows, 32)));
-
-    rt::RenderStats stats;
-    const auto bandStart = std::chrono::high_resolution_clock::now();
-    rt::renderImageRows(setup_.scene, setup_.camera, settings_, pass_, passRow_,
-                        passRow_ + rows, stats);
-    const double bandMs = std::chrono::duration<double, std::milli>(
-                              std::chrono::high_resolution_clock::now() - bandStart)
-                              .count();
-    rowCostMs_ = std::max(0.02, bandMs / static_cast<double>(rows));
-    sampleMs_ += bandMs;
-    lastPassMs_ = sampleMs_;
-    passRow_ += rows;
-    if (bandMs >= budgetMs) {
-      break;
-    }
-  }
-
-  if (passRow_ >= accum_.height) {
-    for (int y = 0; y < accum_.height; ++y) {
-      for (int x = 0; x < accum_.width; ++x) {
-        accum_.at(x, y) += pass_.at(x, y);
-      }
-    }
-    pass_.clear();
-    passRow_ = 0;
-    ++samples_;
-    sampleMs_ = 0.0;
-  }
-  updateTexture();
-}
-
 void Viewer::renderInteractiveFrame(double now) {
+  // 连续拖动时先发布上一张完整预览，再提交最新机位，避免慢机器上一直丢帧。
+  collectBackgroundPass();
   if (viewDirty_) {
-    if (previewMode_ && now < nextPreviewTime_) {
-      // 相机已经变化，等待下一次预览时保留上一张完整图。
+    if (previewMode_ && ((backgroundPassPending_ && previewPending_) ||
+                         now < nextPreviewTime_)) {
       return;
     }
     resetAccumulation();
     viewDirty_ = false;
-    if (previewMode_) {
-      // 完整渲染一个低分辨率样本，避免每次移动都丢弃未完成的行。
-      nextPreviewTime_ = now + 0.08;
-      renderOnePass();
-      return;
+  }
+  if (backgroundPassPending_) return;
+  // 仅在工作线程退出后更新共享场景。滑块连续变化只应用最新值。
+  if (sceneDirty_) {
+    applySceneParameters();
+    sceneDirty_ = false;
+  }
+  const int target = previewMode_ ? 4 : targetSpp_;
+  if (samples_ < target) {
+    if (previewMode_ && samples_ == 0) nextPreviewTime_ = now + 0.033;
+    launchBackgroundPass();
+  }
+}
+
+void Viewer::launchBackgroundPass() {
+  if (backgroundPassPending_ || accum_.width <= 0 || accum_.height <= 0) {
+    return;
+  }
+
+  const rt::Scene *scene = &setup_.scene;
+  const rt::Camera camera = setup_.camera;
+  rt::RenderSettings settings = settings_;
+  settings.width = accum_.width;
+  settings.height = accum_.height;
+  settings.spp = 1;
+  settings.sampleOffset = samples_;
+  settings.areaLightSamples = previewMode_ ? 1 : std::max(1, areaSamples_);
+  settings.threads = std::max(1, settings.threads - 2);
+  previewPending_ = previewMode_;
+  cancel_.store(false);
+  const uint64_t generation = accumulationGeneration_;
+  backgroundPassPending_ = true;
+  backgroundPass_ = std::async(
+      std::launch::async,
+      [scene, camera, settings, generation, this]() {
+        BackgroundPass result;
+        result.generation = generation;
+        result.film.resize(settings.width, settings.height);
+        rt::RenderStats stats;
+        const auto start = std::chrono::high_resolution_clock::now();
+        rt::renderImageRows(*scene, camera, settings, result.film, 0,
+                            settings.height, stats, &cancel_);
+        result.milliseconds = std::chrono::duration<double, std::milli>(
+                                 std::chrono::high_resolution_clock::now() - start)
+                                 .count();
+        return result;
+      });
+}
+
+void Viewer::collectBackgroundPass(bool wait) {
+  if (!backgroundPassPending_) {
+    return;
+  }
+  if (!wait && backgroundPass_.wait_for(std::chrono::seconds(0)) !=
+                   std::future_status::ready) {
+    return;
+  }
+
+  BackgroundPass result = backgroundPass_.get();
+  backgroundPassPending_ = false;
+  if (cancel_.load() || previewPending_ != previewMode_ ||
+      result.generation != accumulationGeneration_ ||
+      result.film.width != accum_.width || result.film.height != accum_.height) {
+    return;
+  }
+
+  for (int y = 0; y < accum_.height; ++y) {
+    for (int x = 0; x < accum_.width; ++x) {
+      accum_.at(x, y) += result.film.at(x, y);
     }
   }
-  renderTimeSlice();
+  ++samples_;
+  if (previewPending_) ++previewUpdates_;
+  lastPassMs_ = result.milliseconds;
+  updateTexture();
 }
 
 void Viewer::updateTexture() {
-  const bool partial = passRow_ > 0;
-  if (samples_ <= 0 && !partial) {
+  if (samples_ <= 0) {
     return;
   }
   const int w = accum_.width;
@@ -506,21 +520,7 @@ void Viewer::updateTexture() {
 
   for (int y = 0; y < h; ++y) {
     for (int x = 0; x < w; ++x) {
-      glm::vec3 c = accum_.at(x, y);
-      int n = samples_;
-      if (partial && y < passRow_) {
-        c += pass_.at(x, y);
-        ++n;
-      }
-      if (n <= 0) {
-        const size_t idx = (static_cast<size_t>(y) * w + x) * 4;
-        rgba_[idx + 0] = 0;
-        rgba_[idx + 1] = 0;
-        rgba_[idx + 2] = 0;
-        rgba_[idx + 3] = 255;
-        continue;
-      }
-      c *= 1.0f / static_cast<float>(n);
+      glm::vec3 c = accum_.at(x, y) / static_cast<float>(samples_);
       c = rt::sanitizeColor(c) * exposure_;
       c = rt::toneMapACES(c);
       c = rt::linearToSRGB(c);
@@ -629,7 +629,6 @@ void Viewer::drawUI() {
       }
     }
 
-    // 状态行。
     ImGui::SetCursorPosY(ImGui::GetContentRegionMax().y - 24.0f);
     ImGui::Text("samples %d/%d   %dx%d   pass %.1f ms   prims %zu", samples_,
                 previewMode_ ? 4 : targetSpp_, accum_.width, accum_.height,
@@ -674,16 +673,7 @@ void Viewer::drawUI() {
     }
 
     if (changed) {
-      applySceneParameters();
-      if (useBvh_) {
-        // 已经建过树则只切开关；否则建树。
-        if (!setup_.scene.bvh.valid()) {
-          buildBvh(true);
-        }
-        setup_.scene.useBvh = true;
-      } else {
-        setup_.scene.useBvh = false;
-      }
+      sceneDirty_ = true;
       applyCamera();
       resetAccumulation();
     }
@@ -706,7 +696,8 @@ void Viewer::drawUI() {
     ImGui::Text("BVH nodes: %zu", setup_.scene.bvh.nodeCount());
     ImGui::Text("BVH build: %.2f ms", setup_.scene.bvhBuildMs);
     ImGui::Text("Environment: %s", envLoaded_ ? "HDR" : "off");
-    ImGui::Text("FPS: %.1f", io.Framerate);
+    ImGui::Text("UI FPS: %.1f", io.Framerate);
+    ImGui::Text("Render: %s", backgroundPassPending_ ? "working" : "ready");
     ImGui::Text("Backend: %s", useBvh_ ? "BVH" : "brute force");
   }
   ImGui::EndChild();
@@ -728,7 +719,7 @@ void Viewer::run() {
 
     drawUI();
 
-    // 隐藏验收仍逐帧画完整样本。交互时每帧只追一个时间片。
+    // 隐藏 smoke 保留同步路径；普通交互使用后台渲染。
     if (g_options.smoke) {
       if (viewDirty_) {
         resetAccumulation();
@@ -787,6 +778,8 @@ void Viewer::run() {
 }
 
 void Viewer::shutdown() {
+  cancel_.store(true);
+  collectBackgroundPass(true);
   if (texture_) {
     glDeleteTextures(1, &texture_);
     texture_ = 0;

@@ -35,6 +35,7 @@
 #include "rt/sampling.h"
 #include "rt/scene.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <thread>
@@ -484,7 +485,8 @@ inline glm::vec3 traceRay(const Scene &scene, const Ray &ray, int depth,
 // ---------------------------------------------------------------------------
 inline void renderImageRows(const Scene &scene, const Camera &camera,
                             const RenderSettings &settings, Film &film,
-                            int yBegin, int yEnd, RenderStats &statsOut) {
+                            int yBegin, int yEnd, RenderStats &statsOut,
+                            const std::atomic<bool> *cancel = nullptr) {
   const auto startTime = std::chrono::high_resolution_clock::now();
 
   yBegin = std::max(0, yBegin);
@@ -506,21 +508,20 @@ inline void renderImageRows(const Scene &scene, const Camera &camera,
   std::vector<std::thread> workers;
   workers.reserve(static_cast<size_t>(threadCount));
 
-  // 每个线程负责 [y0, y1) 的行。没有待渲染的行时直接记零耗时。
-  const int rowsPerThread = rows <= 0 ? 0 : (rows + threadCount - 1) / threadCount;
+  // 动态领取整行：不同图像区域的递归/阴影工作量差异很大，静态分块容易让
+  // 最慢线程拖住整轮。取消标志在像素循环中定期检查，使过期任务尽快退出。
+  std::atomic<int> nextRow{yBegin};
 
   for (int t = 0; t < threadCount && rows > 0; ++t) {
-    const int y0 = yBegin + t * rowsPerThread;
-    const int y1 = std::min(yEnd, y0 + rowsPerThread);
-    if (y0 >= y1) {
-      continue;
-    }
-
-    workers.emplace_back([&, t, y0, y1]() {
+    workers.emplace_back([&, t]() {
       TraceStats &localStats = threadStats[static_cast<size_t>(t)];
 
-      for (int y = y0; y < y1; ++y) {
+      for (int y = nextRow++; y < yEnd; y = nextRow++) {
         for (int x = 0; x < settings.width; ++x) {
+          if (cancel && (x % 4 == 0) &&
+              cancel->load(std::memory_order_relaxed)) {
+            return;
+          }
           const uint64_t pixelIndex =
               static_cast<uint64_t>(y) * settings.width + x;
 
