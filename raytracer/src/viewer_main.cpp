@@ -53,6 +53,8 @@ namespace {
 // ---------------------------------------------------------------------------
 struct Options {
   bool smoke = false;         // 自动跑若干帧后退出（用于无显示器验证）
+  bool asyncSmoke = false;    // smoke 模式下验证后台渲染路径
+  bool dragSmoke = false;
   bool hidden = false;        // 隐藏窗口
   int frames = 8;             // smoke 模式帧数
   std::string screenshot;     // 截图输出（PPM）
@@ -66,6 +68,11 @@ Options parseOptions(int argc, char **argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--smoke") == 0) {
       o.smoke = true;
+    } else if (std::strcmp(argv[i], "--drag-smoke") == 0) {
+      o.smoke = o.asyncSmoke = o.dragSmoke = true;
+    } else if (std::strcmp(argv[i], "--async-smoke") == 0) {
+      o.smoke = true;
+      o.asyncSmoke = true;
     } else if (std::strcmp(argv[i], "--hidden") == 0) {
       o.hidden = true;
     } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -215,7 +222,8 @@ bool Viewer::initialize() {
     return false;
   }
   glfwMakeContextCurrent(window_);
-  glfwSwapInterval(1);
+  // Hidden benchmarks do not present to a monitor. Avoid driver throttling on swap.
+  glfwSwapInterval(g_options.smoke ? 0 : 1);
 
   glewExperimental = GL_TRUE;
   const GLenum glewStatus = glewInit();
@@ -629,10 +637,12 @@ void Viewer::drawUI() {
       }
     }
 
-    ImGui::SetCursorPosY(ImGui::GetContentRegionMax().y - 24.0f);
-    ImGui::Text("samples %d/%d   %dx%d   pass %.1f ms   prims %zu", samples_,
-                previewMode_ ? 4 : targetSpp_, accum_.width, accum_.height,
-                lastPassMs_, setup_.scene.primitives.size());
+    const int target = previewMode_ ? 4 : targetSpp_;
+    ImGui::SetCursorPosY(ImGui::GetContentRegionMax().y - 32.0f);
+    ImGui::Text("passes %d/%d   %dx%d   pass %.1f ms   prims %zu", samples_,
+                target, accum_.width, accum_.height, lastPassMs_,
+                setup_.scene.primitives.size());
+    ImGui::ProgressBar(static_cast<float>(samples_) / target, ImVec2(-1.0f, 5.0f), "");
   }
   ImGui::EndChild();
 
@@ -710,6 +720,8 @@ void Viewer::drawUI() {
 // ---------------------------------------------------------------------------
 void Viewer::run() {
   int frame = 0;
+  const double started = glfwGetTime();
+  double released = 0.0;
   while (!glfwWindowShouldClose(window_)) {
     glfwPollEvents();
 
@@ -717,10 +729,22 @@ void Viewer::run() {
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
 
+    const bool finishedAtFrameStart = samples_ >= targetSpp_ && !previewMode_;
     drawUI();
 
-    // 隐藏 smoke 保留同步路径；普通交互使用后台渲染。
-    if (g_options.smoke) {
+    if (g_options.dragSmoke && !released) {
+      const double elapsed = glfwGetTime() - started;
+      previewMode_ = elapsed < 2.0;
+      yaw_ = previewMode_ ? baseYaw_ + 0.35f * std::sin(rt::kPi * elapsed) : baseYaw_;
+      applyCamera();
+      viewDirty_ = true;
+      if (!previewMode_) {
+        released = glfwGetTime();
+        std::printf("drag: %d previews in %.3f s\n", previewUpdates_, elapsed);
+      }
+    }
+    // 同步 smoke 固定轮数，异步 smoke 走正常调度。
+    if (g_options.smoke && !g_options.asyncSmoke) {
       if (viewDirty_) {
         resetAccumulation();
         viewDirty_ = false;
@@ -731,6 +755,11 @@ void Viewer::run() {
       }
     } else {
       renderInteractiveFrame(glfwGetTime());
+      if (released > 0.0 && samples_ == 1) {
+        std::printf("restored %dx%d in %.3f s\n", accum_.width, accum_.height,
+                    glfwGetTime() - released);
+        released = -1.0;
+      }
     }
 
     ImGui::Render();
@@ -745,7 +774,9 @@ void Viewer::run() {
 
     ++frame;
     if (g_options.smoke) {
-      if (frame >= g_options.frames) {
+      if ((!g_options.dragSmoke || released != 0.0) && frame >= g_options.frames &&
+          (!g_options.asyncSmoke ||
+           (finishedAtFrameStart && samples_ >= targetSpp_ && !backgroundPassPending_))) {
         // 从默认帧缓冲读取 RGBA，并翻转成 PPM 的自上而下行序。
         std::vector<unsigned char> pixels(
             static_cast<size_t>(fbW) * fbH * 3);
@@ -773,7 +804,11 @@ void Viewer::run() {
         break;
       }
     }
-    glfwSwapBuffers(window_);
+    if (g_options.smoke) {
+      glfwWaitEventsTimeout(0.004);
+    } else {
+      glfwSwapBuffers(window_);
+    }
   }
 }
 

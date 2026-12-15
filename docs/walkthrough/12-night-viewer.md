@@ -33,7 +33,7 @@
 
 | 位置 | 职责及状态 |
 |---|---|
-| [main（viewer_main.cpp L692）](../../raytracer/src/viewer_main.cpp#L692)、[parseOptions（viewer_main.cpp L65）](../../raytracer/src/viewer_main.cpp#L65) | 解析 `--smoke`、`--hidden`、`--frames`、`--screenshot`，再跑初始化、循环和退出。smoke 创建隐藏窗口，在指定帧抓取整个窗口像素。 |
+| [main](../../raytracer/src/viewer_main.cpp)、[parseOptions](../../raytracer/src/viewer_main.cpp) | 解析常规 smoke 参数，并增加 `--async-smoke` 与 `--drag-smoke` 两条后台交互验收路径。smoke 创建隐藏窗口，并在验收条件满足后抓取整个窗口像素。 |
 | [initialize（viewer_main.cpp L176）](../../raytracer/src/viewer_main.cpp#L176) | 用 GLFW 开 OpenGL 3.3 核心窗口，把上下文设为当前并加载 GLEW 函数，再启动 ImGui 后端。初始图像是一张 1×1 RGBA 纹理。然后建场景、读 HDR、缓存灯基准、建 BVH、设置相机和累加缓冲。 |
 | [initCamera（viewer_main.cpp L279）](../../raytracer/src/viewer_main.cpp#L279)、[applyCamera（viewer_main.cpp L293）](../../raytracer/src/viewer_main.cpp#L293)、[resetCamera（viewer_main.cpp L299）](../../raytracer/src/viewer_main.cpp#L299) | 由初始位置减目标得到轨道偏移。长度是距离，`atan2(off.x,off.z)` 是偏航，`asin(off.y/distance)` 是俯仰。随后用 `Camera::orbit` 重建相机。Reset 复制已存的基准轨道并清空采样。 |
 | [renderWidth](../../raytracer/src/viewer_main.cpp)、[renderHeight](../../raytracer/src/viewer_main.cpp)、[resetAccumulation](../../raytracer/src/viewer_main.cpp) | 前两者以 960×540 为基准，乘分辨率百分比。拖动预览宽度最多 96 px 并保持宽高比。重置时清空 Film 和 `samples_`，同时递增 generation 并请求取消尚未完成的旧任务。 |
@@ -42,12 +42,19 @@
 | [renderInteractiveFrame](../../raytracer/src/viewer_main.cpp)、[launchBackgroundPass](../../raytracer/src/viewer_main.cpp)、[collectBackgroundPass](../../raytracer/src/viewer_main.cpp) | UI 线程只轮询后台 pass；渲染任务捕获当前相机、采样设置和 generation。机位或参数变化后会设置取消标志，过期结果即使稍后返回也不会并入新图。工作线程通过原子行索引动态领取渲染行，减少静态分块造成的尾部等待。 |
 | [renderOnePass](../../raytracer/src/viewer_main.cpp) | 保留同步 smoke 路径用于基础验收；每轮仍渲染 1 spp 并累加到 `accum_`。普通交互路径不再在 UI 线程执行整轮光追。 |
 | [updateTexture](../../raytracer/src/viewer_main.cpp) | 每像素取 `accum_/samples_`，然后曝光、ACES、sRGB 和 8 位量化，打包成 RGBA8 上传给 OpenGL。 |
-| [run](../../raytracer/src/viewer_main.cpp) | 普通模式持续处理事件、绘制 UI 并轮询后台任务；隐藏 smoke 保留同步渲染路径用于基础验收。 |
+| [run](../../raytracer/src/viewer_main.cpp) | 普通模式持续处理事件、绘制 UI 并轮询后台任务；同步 smoke 保留基础验收路径。`--async-smoke` 走与交互相同的后台完整累积，`--drag-smoke` 自动连续改变机位约 2 秒，统计低分辨率预览发布次数，并检查松手后恢复正常分辨率。底部进度条显示已完成 pass 数。 |
 | [saveScreenshot（viewer_main.cpp L434）](../../raytracer/src/viewer_main.cpp#L434)、[shutdown（viewer_main.cpp L675）](../../raytracer/src/viewer_main.cpp#L675) | 保存按钮把 CPU 累加图均值写成 PPM，画面只包括渲染图；smoke 的窗口读回还含面板，写盘时反转行序。退出时依次删除 GL 纹理、释放 ImGui 后端和上下文、销毁窗口并终止 GLFW。 |
 
 ### 哪些地方可以联系到以前的 OpenGL 作业
 
-窗口事件、视口、二维纹理上传和 ImGui 后端仍走 OpenGL。球三角形求交、BVH、BRDF、阴影与折射都在 CPU 上完成，但整轮光追现在运行在后台任务中，因此 UI 线程可以持续处理输入和重绘。连续拖动时使用低分辨率预览；新机位最短提交间隔为 33 ms。相机或参数再次变化会取消失效工作，并通过 generation 丢弃已经过期的返回结果。
+窗口事件、视口、二维纹理上传和 ImGui 后端仍走 OpenGL。球三角形求交、BVH、BRDF、阴影与折射都在 CPU 上完成，但整轮光追现在运行在后台任务中，因此 UI 线程可以持续处理输入和重绘。连续拖动时使用低分辨率预览；新机位最短提交间隔为 33 ms。相机或参数再次变化会取消失效工作，并通过 generation 丢弃已经过期的返回结果。隐藏 smoke 会关闭垂直同步并用短事件等待驱动循环，因此 `--drag-smoke` 输出的 preview 次数只表示后台结果发布次数，不能当作显示器 FPS。
+
+后台路径可直接用以下两条命令验收：
+
+```powershell
+.\build\viewer.exe --async-smoke --screenshot build\async.ppm
+.\build\viewer.exe --drag-smoke --screenshot build\drag.ppm
+```
 
 ## 4. 六组如何复现
 
