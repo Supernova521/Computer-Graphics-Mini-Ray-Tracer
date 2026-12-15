@@ -80,6 +80,9 @@ struct RenderSettings {
   bool useBvh = false;  // 第 3 部分接入 BVH 后生效
   float envRotationDeg = 0.0f;  // 第 3 部分接入 HDR 后生效
   int areaLightSamples = 4;     // 每个着色点的灯面样本数 M
+  bool stratifyLight = false;
+  bool centerPixel = false;
+  bool progressiveJitter = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -255,8 +258,19 @@ inline glm::vec3 shadeSurface(const Scene &scene, const Hit &hit,
       const glm::vec3 nLight = light.normal();
       glm::vec3 sum(0.0f);
 
+      // 等面积分层，每格独立抖动。非矩形预算退化为条带。
+      int cols = 1;
+      if (settings.stratifyLight) {
+        cols = static_cast<int>(std::sqrt(sampleCount));
+        while (sampleCount % cols != 0) --cols;
+      }
+      const int rows = sampleCount / cols;
       for (int m = 0; m < sampleCount; ++m) {
-        const glm::vec2 uv = rng.next2D();  // 每样本独立的 (u,v)
+        glm::vec2 uv = rng.next2D();
+        if (settings.stratifyLight) {
+          uv.x = (m % cols + uv.x) / cols;
+          uv.y = (m / cols + uv.y) / rows;
+        }
         const glm::vec3 y = light.samplePoint(uv.x, uv.y);
 
         const glm::vec3 toLight = y - hit.position;
@@ -305,7 +319,7 @@ inline glm::vec3 shadeSurface(const Scene &scene, const Hit &hit,
 // 前置声明：traceDielectric 内部会递归调用 traceRay。
 inline glm::vec3 traceRay(const Scene &scene, const Ray &ray, int depth,
                           const RenderSettings &settings, Rng &rng,
-                          TraceStats *stats);
+                          TraceStats *stats, Hit *primary = nullptr);
 
 // ---------------------------------------------------------------------------
 //  镜面反射
@@ -437,9 +451,10 @@ inline glm::vec3 traceDielectric(const Scene &scene, const Hit &hit,
 // ---------------------------------------------------------------------------
 inline glm::vec3 traceRay(const Scene &scene, const Ray &ray, int depth,
                           const RenderSettings &settings, Rng &rng,
-                          TraceStats *stats) {
+                          TraceStats *stats, Hit *primary) {
   Hit hit;
   if (!scene.closestHit(ray, hit, stats)) {
+    if (primary) *primary = Hit();
     // 射线离开场景：查询 HDR 环境（步骤 8）；未启用时退回背景色。
     if (settings.enableEnvironment && scene.hasEnvironment) {
       return scene.environmentColor(ray.dir,
@@ -450,6 +465,7 @@ inline glm::vec3 traceRay(const Scene &scene, const Ray &ray, int depth,
 
   const Material &mat = scene.materials[static_cast<size_t>(hit.material)];
 
+  if (primary) *primary = hit;
   switch (mat.type) {
     case MaterialType::Emissive:
       // 自发光表面：直接返回 emission；不参与阴影/递归。
@@ -479,14 +495,15 @@ inline glm::vec3 traceRay(const Scene &scene, const Ray &ray, int depth,
 // ---------------------------------------------------------------------------
 //  renderImageRows：渲染 [yBegin, yEnd) 这几行
 // ---------------------------------------------------------------------------
-//  展台用它把一帧切成十几毫秒的时间片，避免整张图占住窗口线程。
+//  展台每轮 1 spp，可跳过已收敛像素，并取回主射线交点。
 //  多线程按行分块，每个线程写自己的行。随机流由像素/样本/维度决定，
 //  所以分几次调用和一次画完的结果相同。film 必须已经是整张图的尺寸。
 // ---------------------------------------------------------------------------
 inline void renderImageRows(const Scene &scene, const Camera &camera,
                             const RenderSettings &settings, Film &film,
                             int yBegin, int yEnd, RenderStats &statsOut,
-                            const std::atomic<bool> *cancel = nullptr) {
+                            const std::atomic<bool> *cancel = nullptr,
+                            const unsigned char *active = nullptr, Hit *hits = nullptr) {
   const auto startTime = std::chrono::high_resolution_clock::now();
 
   yBegin = std::max(0, yBegin);
@@ -508,8 +525,7 @@ inline void renderImageRows(const Scene &scene, const Camera &camera,
   std::vector<std::thread> workers;
   workers.reserve(static_cast<size_t>(threadCount));
 
-  // 动态领取整行：不同图像区域的递归/阴影工作量差异很大，静态分块容易让
-  // 最慢线程拖住整轮。取消标志在像素循环中定期检查，使过期任务尽快退出。
+  // 各行活跃像素数差异大，动态领取整行。
   std::atomic<int> nextRow{yBegin};
 
   for (int t = 0; t < threadCount && rows > 0; ++t) {
@@ -518,12 +534,10 @@ inline void renderImageRows(const Scene &scene, const Camera &camera,
 
       for (int y = nextRow++; y < yEnd; y = nextRow++) {
         for (int x = 0; x < settings.width; ++x) {
-          if (cancel && (x % 4 == 0) &&
-              cancel->load(std::memory_order_relaxed)) {
-            return;
-          }
+          if (cancel && (x % 4 == 0) && cancel->load(std::memory_order_relaxed)) return;
           const uint64_t pixelIndex =
               static_cast<uint64_t>(y) * settings.width + x;
+          if (active && !active[pixelIndex]) continue;
 
           glm::vec3 sum(0.0f);
 
@@ -538,7 +552,17 @@ inline void renderImageRows(const Scene &scene, const Camera &camera,
             Rng pathRng = Rng::forPixelSample(settings.seed, pixelIndex,
                                               sampleIndex, 1);
 
-            const glm::vec2 jitter = jitterRng.next2D();
+            glm::vec2 jitter;
+            if (settings.centerPixel) {
+              jitter = glm::vec2(0.5f);
+            } else if (settings.progressiveJitter) {
+              // R2 序列按像素随机平移，跨 pass 均匀覆盖像素内部。
+              auto shift = Rng::forPixelSample(settings.seed, pixelIndex, 0, 0);
+              jitter = glm::fract(shift.next2D() + static_cast<float>(sampleIndex) *
+                                  glm::vec2(0.754877666f, 0.569840296f));
+            } else {
+              jitter = jitterRng.next2D();
+            }
             const Ray ray = camera.generateRay(static_cast<float>(x),
                                                static_cast<float>(y),
                                                jitter.x, jitter.y);
@@ -560,7 +584,8 @@ inline void renderImageRows(const Scene &scene, const Camera &camera,
               continue;
             }
 
-            sum += traceRay(scene, ray, 0, settings, pathRng, &localStats);
+            sum += traceRay(scene, ray, 0, settings, pathRng, &localStats,
+                            hits ? hits + pixelIndex : nullptr);
           }
 
           film.at(x, y) = sum / static_cast<float>(std::max(1, settings.spp));

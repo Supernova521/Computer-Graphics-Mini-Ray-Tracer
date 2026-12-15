@@ -27,6 +27,9 @@
 #include "rt/film.h"
 #include "rt/integrator.h"
 #include "rt/night_scene.h"
+#include "rt/viewer_filter.h"
+#include "rt/progressive.h"
+#include <memory>
 
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
@@ -130,9 +133,13 @@ class Viewer {
   rt::Film accum_;             // 线性累加
   int samples_ = 0;
   int targetSpp_ = 12;
-  int baseWidth_ = 960;
-  int baseHeight_ = 540;
-  int resolutionPercent_ = 55;
+  int baseWidth_ = 992;
+  int baseHeight_ = 558;
+  int resolutionPercent_ = 100;
+  rt::Film protectedAccum_;
+  std::shared_ptr<rt::Progressive> progress_;
+  bool adaptive_ = true;
+  float averageSpp_ = 0;
   int areaSamples_ = 4;
   float exposure_ = 1.15f;
   double lastPassMs_ = 0.0;
@@ -140,6 +147,7 @@ class Viewer {
 
   struct BackgroundPass {
     rt::Film film;
+    rt::Film display;
     double milliseconds = 0.0;
     uint64_t generation = 0;
   };
@@ -165,6 +173,8 @@ class Viewer {
   bool previewMode_ = false;
   double nextPreviewTime_ = 0.0;
   std::vector<unsigned char> rgba_;
+  std::vector<unsigned char> filterScratch_;
+  bool denoise_ = true;
 
   // 当前渲染分辨率。
   int renderWidth() const {
@@ -354,6 +364,8 @@ void Viewer::applySceneParameters() {
   const unsigned cores = std::thread::hardware_concurrency();
   settings_.threads = cores == 0 ? 4 : static_cast<int>(cores);
   settings_.seed = 2026;
+  settings_.stratifyLight = true;
+  settings_.progressiveJitter = true;
 
   // 面光源模式下关闭同位置主点光；点光模式则启用。
   setup_.scene.areaLight.enabled = useArea_;
@@ -396,7 +408,8 @@ void Viewer::resetAccumulation() {
                     ? std::max(1, renderHeight() * w / renderWidth())
                     : renderHeight();
   accum_.resize(w, h);
-  accum_.clear();
+  progress_ = std::make_shared<rt::Progressive>();
+  averageSpp_ = 0;
   samples_ = 0;
   settings_.width = w;
   settings_.height = h;
@@ -415,18 +428,14 @@ void Viewer::renderOnePass() {
   settings_.sampleOffset = samples_;
   settings_.areaLightSamples = previewMode_ ? 1 : std::max(1, areaSamples_);
 
-  rt::Film pass(accum_.width, accum_.height);
-  rt::RenderStats stats;
+  cancel_.store(false);
   const auto t0 = std::chrono::high_resolution_clock::now();
-  rt::renderImage(setup_.scene, setup_.camera, settings_, pass, stats);
+  progress_->step(setup_.scene, setup_.camera, settings_, adaptive_ && !previewMode_,
+                  accum_, protectedAccum_, cancel_, true, previewMode_);
   const auto t1 = std::chrono::high_resolution_clock::now();
   lastPassMs_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-  for (int y = 0; y < accum_.height; ++y) {
-    for (int x = 0; x < accum_.width; ++x) {
-      accum_.at(x, y) += pass.at(x, y);
-    }
-  }
+  averageSpp_ = float(progress_->samples) / accum_.pixels.size();
   ++samples_;
   updateTexture();
 }
@@ -467,7 +476,9 @@ void Viewer::launchBackgroundPass() {
   settings.height = accum_.height;
   settings.spp = 1;
   settings.sampleOffset = samples_;
-  settings.areaLightSamples = previewMode_ ? 1 : std::max(1, areaSamples_);
+  settings.areaLightSamples =
+      previewMode_ ? 2 : std::max(1, areaSamples_);
+  settings.centerPixel = previewMode_ && samples_ == 0;
   settings.threads = std::max(1, settings.threads - 2);
   previewPending_ = previewMode_;
   cancel_.store(false);
@@ -475,14 +486,13 @@ void Viewer::launchBackgroundPass() {
   backgroundPassPending_ = true;
   backgroundPass_ = std::async(
       std::launch::async,
-      [scene, camera, settings, generation, this]() {
+      [scene, camera, settings, generation, this, state = progress_,
+       adaptive = adaptive_, preview = previewMode_]() {
         BackgroundPass result;
         result.generation = generation;
-        result.film.resize(settings.width, settings.height);
-        rt::RenderStats stats;
         const auto start = std::chrono::high_resolution_clock::now();
-        rt::renderImageRows(*scene, camera, settings, result.film, 0,
-                            settings.height, stats, &cancel_);
+        state->step(*scene, camera, settings, adaptive && !preview, result.film,
+                    result.display, cancel_, true, preview);
         result.milliseconds = std::chrono::duration<double, std::milli>(
                                  std::chrono::high_resolution_clock::now() - start)
                                  .count();
@@ -507,11 +517,9 @@ void Viewer::collectBackgroundPass(bool wait) {
     return;
   }
 
-  for (int y = 0; y < accum_.height; ++y) {
-    for (int x = 0; x < accum_.width; ++x) {
-      accum_.at(x, y) += result.film.at(x, y);
-    }
-  }
+  accum_ = std::move(result.film);
+  protectedAccum_ = std::move(result.display);
+  averageSpp_ = float(progress_->samples) / accum_.pixels.size();
   ++samples_;
   if (previewPending_) ++previewUpdates_;
   lastPassMs_ = result.milliseconds;
@@ -528,7 +536,7 @@ void Viewer::updateTexture() {
 
   for (int y = 0; y < h; ++y) {
     for (int x = 0; x < w; ++x) {
-      glm::vec3 c = accum_.at(x, y) / static_cast<float>(samples_);
+      glm::vec3 c = (denoise_ ? protectedAccum_ : accum_).at(x, y);
       c = rt::sanitizeColor(c) * exposure_;
       c = rt::toneMapACES(c);
       c = rt::linearToSRGB(c);
@@ -540,6 +548,7 @@ void Viewer::updateTexture() {
     }
   }
 
+  if (denoise_ && previewMode_) rt::filterDisplay(rgba_, w, h, samples_, filterScratch_);
   glBindTexture(GL_TEXTURE_2D, texture_);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
                GL_UNSIGNED_BYTE, rgba_.data());
@@ -549,16 +558,15 @@ void Viewer::saveScreenshot(const std::string &path) {
   if (samples_ <= 0) {
     return;
   }
-  rt::Film avg(accum_.width, accum_.height);
-  const float inv = 1.0f / static_cast<float>(samples_);
-  for (int y = 0; y < avg.height; ++y) {
-    for (int x = 0; x < avg.width; ++x) {
-      avg.at(x, y) = accum_.at(x, y) * inv;
-    }
-  }
-  if (avg.savePPM(path, exposure_, rt::ToneMapMode::ACES)) {
-    std::printf("saved %s (%dx%d, %d spp)\n", path.c_str(), avg.width,
-                avg.height, samples_);
+  std::ofstream out(path, std::ios::binary);
+  out << "P6\n" << accum_.width << ' ' << accum_.height << "\n255\n";
+  std::vector<unsigned char> rgb(rgba_.size() / 4 * 3);
+  for (size_t i = 0; i < rgba_.size() / 4; ++i)
+    std::copy_n(rgba_.data() + 4*i, 3, rgb.data() + 3*i);
+  out.write(reinterpret_cast<const char *>(rgb.data()), rgb.size());
+  if (out) {
+    std::printf("saved %s (%dx%d, %d spp)\n", path.c_str(), accum_.width,
+                accum_.height, samples_);
   }
 }
 
@@ -637,11 +645,12 @@ void Viewer::drawUI() {
       }
     }
 
+    // 自适应采样下每个像素的样本数不同，进度按完成的轮次计算。
     const int target = previewMode_ ? 4 : targetSpp_;
     ImGui::SetCursorPosY(ImGui::GetContentRegionMax().y - 32.0f);
-    ImGui::Text("passes %d/%d   %dx%d   pass %.1f ms   prims %zu", samples_,
-                target, accum_.width, accum_.height, lastPassMs_,
-                setup_.scene.primitives.size());
+    ImGui::Text("passes %d/%d   %.2f avg spp   %dx%d   pass %.1f ms   prims %zu",
+                samples_, target, averageSpp_, accum_.width,
+                accum_.height, lastPassMs_, setup_.scene.primitives.size());
     ImGui::ProgressBar(static_cast<float>(samples_) / target, ImVec2(-1.0f, 5.0f), "");
   }
   ImGui::EndChild();
@@ -675,9 +684,33 @@ void Viewer::drawUI() {
 
     ImGui::Spacing();
     ImGui::TextUnformatted("Sampling");
+    if (ImGui::Button("Fast")) {
+      targetSpp_ = 4;
+      areaSamples_ = 2;
+      resolutionPercent_ = 40;
+      changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Balanced")) {
+      targetSpp_ = 12;
+      areaSamples_ = 4;
+      resolutionPercent_ = 100;
+      changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Clean")) {
+      targetSpp_ = 32;
+      areaSamples_ = 8;
+      resolutionPercent_ = 100;
+      changed = true;
+    }
     changed |= ImGui::SliderInt("Pixel spp", &targetSpp_, 1, 64);
     changed |= ImGui::SliderInt("Resolution %", &resolutionPercent_, 25, 100);
     changed |= ImGui::Checkbox("BVH", &useBvh_);
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Denoise", &denoise_)) updateTexture();
+    ImGui::SameLine();
+    changed |= ImGui::Checkbox("Adaptive", &adaptive_);
     if (ImGui::SliderFloat("Exposure", &exposure_, 0.3f, 3.0f, "%.2f")) {
       updateTexture();
     }

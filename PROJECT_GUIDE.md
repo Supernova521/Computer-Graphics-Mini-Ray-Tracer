@@ -18,10 +18,10 @@
 | HDR 环境 | 用 stb_image 读浮点经纬图，按方向双线性采样，可旋转和缩放强度。射线打空时可读取环境，粗糙金属当前有沿镜面方向读取环境的近似贡献。 | `EnvironmentMap::load()`、`sample()`、`Scene::environmentColor()`。[envmap.h](raytracer/include/rt/envmap.h) · [scene.h](raytracer/include/rt/scene.h) · [stb_image_impl.cpp](raytracer/src/stb_image_impl.cpp) |
 | 矩形面光与软阴影 | 均匀抽取 `M` 个灯面点，计算 BRDF、几何权重与可见性后求平均。灯面尺寸会改变半影宽度，修改面积时按代码中的功率约定重新标定辐亮度。 | `RectLight::samplePoint()`、`setTotalPower()`、`shadeSurface()`。[light.h](raytracer/include/rt/light.h) · [integrator.h](raytracer/include/rt/integrator.h) |
 | 蒙特卡洛采样与输出 | 像素内随机抖动、灯面随机采样，按种子和像素/样本号复现。`spp` 是每个像素的样本数，`M` 是每次面光直接照明采样的灯面点数。Film 在线性 RGB 中累积，保存线性 PFM 或显示用 PPM。 | `Rng::forPixelSample()`、`renderImage()`、`renderImageRows()`、`Film::savePFM()`、`savePPM()`。[sampling.h](raytracer/include/rt/sampling.h) · [integrator.h](raytracer/include/rt/integrator.h) · [film.h](raytracer/include/rt/film.h) |
-| 离线渲染与交互展台 | 离线程序建场景、整图渲染、写文件。普通窗口按时间片渐进渲染，把 CPU 处理后的 `RGBA8` 上传到 OpenGL 纹理，由 ImGui 的内置 shader 绘制图像与控件。求交、BVH、材质和色调映射在 CPU 上运行。 | 离线 `main()` 与展台 `Viewer::run()`、`renderTimeSlice()`、`updateTexture()`。[main.cpp](raytracer/src/main.cpp) · [viewer_main.cpp](raytracer/src/viewer_main.cpp) |
+| 离线渲染与交互展台 | 离线程序整图渲染并写文件。展台在后台逐轮渲染，主线程将 `RGBA8` 上传到 OpenGL 纹理，由 ImGui 绘制图像和控件。 | [main.cpp](raytracer/src/main.cpp) · [viewer_main.cpp](raytracer/src/viewer_main.cpp) |
 | 验收与复现 | C++ 自检、Python 图像验收、五阶段复现脚本、最终六组对照及计时表。 | [rt_selftest.cpp](raytracer/tests/rt_selftest.cpp) · [verify.py](raytracer/scripts/verify.py) · [run_final.ps1](raytracer/scripts/run_final.ps1) |
 
-按实现顺序阅读可从[十二步源码导读](docs/walkthrough/00-start.md)进入。最新版展台从 `Viewer::run()` 调用 `renderTimeSlice()` 处理交互，隐藏窗口测试使用 `renderOnePass()`。[viewer_main.cpp](raytracer/src/viewer_main.cpp)
+按实现顺序阅读可从[十二步源码导读](docs/walkthrough/00-start.md)进入。展台从 `Viewer::run()` 调用 `renderInteractiveFrame()` 处理交互，同步 smoke 使用 `renderOnePass()`。
 
 ## 场景示例
 
@@ -121,18 +121,19 @@ foreach ($phase in 1..5) { & $graphicsPython scripts\verify.py "phase$phase" }
 | 展台默认 528×297，目标 12 spp、M=4 | 以隐藏窗口测正常交互分支，帧耗时中位数约 **25 ms**，其中光追约 **18.5 ms**，整图颜色转换约 **3 ms**，纹理上传的 CPU 调用约 **0.08 ms**。前 120 帧经过 **3.03 秒**，首轮进行到第 **161/297** 行。 |
 | 拖动与 BVH 切换 | 模拟连续 24 帧拖动期间，176×99 预览更新纹理 **0 次**。240×135 短测中，开启/关闭 BVH 的帧耗时中位数分别约为 **23/707 ms**。 |
 
-### 卡顿是怎样发生的
+### 旧版瓶颈与当前实现
 
-- **界面线程等待当前行批次。** `renderTimeSlice()` 以常态 12 ms、拖动 20 ms 为目标，用上一批耗时估计行数。一旦启动这批工作，窗口线程就会等待 `join()`。上面的默认短测里，154 批只算了 161 行，至少 147 批各只有一行。线程数受行数限制，单行批次只能启动一个工作线程。[renderTimeSlice()](raytracer/src/viewer_main.cpp#L418) · [renderImageRows()](raytracer/include/rt/integrator.h#L485)
-- **拖动时图像显示落后。** 鼠标每次移动就设置 `viewDirty_`。该帧清空旧样本并设 `publish = false`，计算低分辨率预览，屏幕保留旧纹理。相机稳定后，后续帧才发布新结果。完成整轮采样后 `samples` 才加一。[拖动处理](raytracer/src/viewer_main.cpp#L591) · [主循环](raytracer/src/viewer_main.cpp#L701)
-- **发布时扫描整张图。** 即使新进度只有几行，`updateTexture()` 也会重新平均、曝光、编码整图，再上传 `RGBA8`。显示层有优化空间，本机计时显示更大的开销来自 CPU 光追与等待。[updateTexture()](raytracer/src/viewer_main.cpp#L480)
+- 上表记录旧版同步时间片的测量。`15be7c8` 引入 80 ms 节流。当前展台改为后台整轮渲染，新机位预览最短提交间隔为 33 ms，宽度最多 96 px，M=2，停住后最多累积 4 spp。松手恢复面板设定。
+- [交互调度](raytracer/src/viewer_main.cpp#L485) 在连续拖动中允许当前预览完成，再提交最新机位。控件改动请求取消旧任务，后台退出后再应用最新场景参数。展台使用等面积分层面光采样，离线默认仍用独立均匀采样。
+- 在 `raytracer` 下运行 `./build/viewer.exe --drag-smoke --screenshot build/drag.ppm`，程序模拟两秒相机转动，报告预览上传次数和松手后首轮耗时。该测试不包含真实鼠标输入和显示器延迟。
+- 每完成一轮或修改曝光时，`updateTexture()` 重新平均、曝光、编码整图，再上传 `RGBA8`。
 
 ### 尚可实现的性能与交互改进
 
 | 方向 | 做法与验收 |
 |---|---|
 | 后台渲染与固定线程池 | 将光追移出界面循环，用常驻线程处理二维小块，让单行也能分给多线程。给每次相机/材质变化新的编号，取消过期任务，发布与最新参数匹配的缓冲。对照帧耗时 P95、最长卡顿和第一个可见预览的延时。 |
-| 跟手预览与渐进累积 | 拖动时定期发布最近完成的低分辨率、低 M 预览。在松手后恢复正常画质，测试持续转动、突然变向、拖停后累积和调曝光。 |
+| 跟手预览与渐进累积 | 已实现节流低分辨率预览、后台 pass、过期结果丢弃及松手恢复全分辨率。仍建议在目标机器测量持续转动、突然变向、拖停累积和调控件时的交互延迟。 |
 | 部分上传和自写显示 shader | 固定尺寸时用 `glTexSubImage2D()` 更新变化区域。若将线性 HDR 上传至 GPU，可由自写片元着色器完成曝光、色调映射和显示编码。分别测动态曝光、局部刷新和光追耗时。 |
 | 加速结构改进 | 在相同网格和同一批射线上比较中位划分与 SAH，并测试不同叶子大小。重复模型可复用局部 BVH，再建实例层加速结构。记录建树、遍历、求交次数和内存。 |
 | 修正擦边时的 BVH 一致性 | 一条距三角形边缘外侧约 `5e-7` 的测试射线被三角形重心容差接受，BVH 精确边界会先剪掉它。可统一求交边界定义，或用与容差匹配的保守包围盒，回归擦边、共享边、近平行射线和逐像素一致性。[三角形求交](raytracer/include/rt/geometry.h#L186) · [包围盒求交](raytracer/include/rt/core.h#L276) |
