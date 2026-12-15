@@ -33,28 +33,46 @@
 
 | 位置 | 职责及状态 |
 |---|---|
-| [main](../../raytracer/src/viewer_main.cpp)、[parseOptions](../../raytracer/src/viewer_main.cpp) | 解析常规 smoke 参数，并增加 `--async-smoke` 与 `--drag-smoke` 两条后台交互验收路径。smoke 创建隐藏窗口，并在验收条件满足后抓取整个窗口像素。 |
+| [main（viewer_main.cpp L692）](../../raytracer/src/viewer_main.cpp#L692)、[parseOptions（viewer_main.cpp L65）](../../raytracer/src/viewer_main.cpp#L65) | 解析 `--smoke`、`--hidden`、`--frames`、`--screenshot`，再跑初始化、循环和退出。smoke 创建隐藏窗口，在指定帧抓取整个窗口像素。 |
 | [initialize（viewer_main.cpp L176）](../../raytracer/src/viewer_main.cpp#L176) | 用 GLFW 开 OpenGL 3.3 核心窗口，把上下文设为当前并加载 GLEW 函数，再启动 ImGui 后端。初始图像是一张 1×1 RGBA 纹理。然后建场景、读 HDR、缓存灯基准、建 BVH、设置相机和累加缓冲。 |
 | [initCamera（viewer_main.cpp L279）](../../raytracer/src/viewer_main.cpp#L279)、[applyCamera（viewer_main.cpp L293）](../../raytracer/src/viewer_main.cpp#L293)、[resetCamera（viewer_main.cpp L299）](../../raytracer/src/viewer_main.cpp#L299) | 由初始位置减目标得到轨道偏移。长度是距离，`atan2(off.x,off.z)` 是偏航，`asin(off.y/distance)` 是俯仰。随后用 `Camera::orbit` 重建相机。Reset 复制已存的基准轨道并清空采样。 |
-| [renderWidth](../../raytracer/src/viewer_main.cpp)、[renderHeight](../../raytracer/src/viewer_main.cpp)、[resetAccumulation](../../raytracer/src/viewer_main.cpp) | 前两者以 960×540 为基准，乘分辨率百分比。拖动预览宽度最多 96 px 并保持宽高比。重置时清空 Film 和 `samples_`，同时递增 generation 并请求取消尚未完成的旧任务。 |
+| [renderWidth（viewer_main.cpp L155）](../../raytracer/src/viewer_main.cpp#L155)、[renderHeight（viewer_main.cpp L159）](../../raytracer/src/viewer_main.cpp#L159)、[resetAccumulation（viewer_main.cpp L374）](../../raytracer/src/viewer_main.cpp#L374) | 前两者以 960×540 为基准，乘分辨率百分比。拖动预览宽度最多 96 px，并保持目标宽高比。重置时清空 Film 和 `samples_`，递增 generation，使尚未完成的旧机位结果在返回后被丢弃。 |
 | [applySceneParameters（viewer_main.cpp L311）](../../raytracer/src/viewer_main.cpp#L311)、[applyLightSize（viewer_main.cpp L344）](../../raytracer/src/viewer_main.cpp#L344)、[buildBvh（viewer_main.cpp L352）](../../raytracer/src/viewer_main.cpp#L352) | 按材质名更新玻璃 IOR 和黄铜环粗糙度，把光路、采样和环境选项写入 settings。灯边从原始大小重算，中心固定，调 `L_e A` 保持强度。BVH 在初始化建好，交互开关选择查询后端。 |
-| [drawUI](../../raytracer/src/viewer_main.cpp)、[updateCameraDrag](../../raytracer/src/viewer_main.cpp) | ImGui 画左侧图和右侧控件。悬停图像后滚轮可改变相机距离，左键拖动调整偏航和俯仰。拖动时切到低分辨率预览，释放后回到常态分辨率重新累加。参数变化只标记场景过期，等待后台任务退出后再安全更新共享场景。 |
-| [renderInteractiveFrame](../../raytracer/src/viewer_main.cpp)、[launchBackgroundPass](../../raytracer/src/viewer_main.cpp)、[collectBackgroundPass](../../raytracer/src/viewer_main.cpp) | UI 线程只轮询后台 pass；渲染任务捕获当前相机、采样设置和 generation。机位或参数变化后会设置取消标志，过期结果即使稍后返回也不会并入新图。工作线程通过原子行索引动态领取渲染行，减少静态分块造成的尾部等待。 |
-| [renderOnePass](../../raytracer/src/viewer_main.cpp) | 保留同步 smoke 路径用于基础验收；每轮仍渲染 1 spp 并累加到 `accum_`。普通交互路径不再在 UI 线程执行整轮光追。 |
-| [updateTexture](../../raytracer/src/viewer_main.cpp) | 每像素取 `accum_/samples_`，然后曝光、ACES、sRGB 和 8 位量化，打包成 RGBA8 上传给 OpenGL。 |
-| [run](../../raytracer/src/viewer_main.cpp) | 普通模式持续处理事件、绘制 UI 并轮询后台任务；同步 smoke 保留基础验收路径。`--async-smoke` 走与交互相同的后台完整累积，`--drag-smoke` 自动连续改变机位约 2 秒，统计低分辨率预览发布次数，并检查松手后恢复正常分辨率。底部进度条显示已完成 pass 数。 |
+| [drawUI（viewer_main.cpp L577）](../../raytracer/src/viewer_main.cpp#L577)、[updateCameraDrag（viewer_main.cpp L560）](../../raytracer/src/viewer_main.cpp#L560) | ImGui 画左侧图和右侧控件。悬停图像后滚轮可改变相机距离，左键拖动调整偏航和俯仰。拖动开始时切到低分辨率预览，松开后回到全分辨率累积。曝光改动只重映射已有线性样本。 |
+| [renderInteractiveFrame（viewer_main.cpp L478）](../../raytracer/src/viewer_main.cpp#L478)、[launchBackgroundPass（viewer_main.cpp L498）](../../raytracer/src/viewer_main.cpp#L498)、[collectBackgroundPass（viewer_main.cpp L538）](../../raytracer/src/viewer_main.cpp#L538) | 每帧只轮询后台 pass 是否完成；完成后才在 UI 线程合并累积和上传纹理。后台任务捕获相机、采样设置和当前 generation；相机改变后旧结果不合入新图。预览使用 M=2，机位稳定时最多累积 4 spp；完整分辨率使用面板的 spp/M。 |
+| [updateTexture（viewer_main.cpp L564）](../../raytracer/src/viewer_main.cpp#L564) | 每像素取 `accum_/samples_`，再曝光、ACES、sRGB、8 位量化并上传 RGBA8。纹理过滤使用 GL_LINEAR，缩放显示时插值相邻像素。 |
+| [run（viewer_main.cpp L720）](../../raytracer/src/viewer_main.cpp#L720) | 每帧轮询系统事件并构建 ImGui 界面；普通模式不等待后台光追，smoke 模式可选择同步验收或 `--async-smoke` 后台路径。交换缓冲显示，smoke 在退出前用 `glReadPixels` 读取画面。 |
 | [saveScreenshot（viewer_main.cpp L434）](../../raytracer/src/viewer_main.cpp#L434)、[shutdown（viewer_main.cpp L675）](../../raytracer/src/viewer_main.cpp#L675) | 保存按钮把 CPU 累加图均值写成 PPM，画面只包括渲染图；smoke 的窗口读回还含面板，写盘时反转行序。退出时依次删除 GL 纹理、释放 ImGui 后端和上下文、销毁窗口并终止 GLFW。 |
 
 ### 哪些地方可以联系到以前的 OpenGL 作业
 
-窗口事件、视口、二维纹理上传和 ImGui 后端仍走 OpenGL。球三角形求交、BVH、BRDF、阴影与折射都在 CPU 上完成，但整轮光追现在运行在后台任务中，因此 UI 线程可以持续处理输入和重绘。连续拖动时使用低分辨率预览；新机位最短提交间隔为 33 ms。相机或参数再次变化会取消失效工作，并通过 generation 丢弃已经过期的返回结果。隐藏 smoke 会关闭垂直同步并用短事件等待驱动循环，因此 `--drag-smoke` 输出的 preview 次数只表示后台结果发布次数，不能当作显示器 FPS。
+OpenGL 负责纹理显示和界面，CPU 后台执行光追。拖动预览宽度上限为 96 px，M=2，新机位提交间隔至少 33 ms。首轮采样像素中心，停住后追加抖动样本。松开后单独累积正常画质。材质、灯光和 BVH 参数变化会请求取消旧任务，主循环继续响应，等后台退出后再更新共享场景。高分辨率、关闭 BVH 或提高灯面采样数都会增加收敛时间。
 
-后台路径可直接用以下两条命令验收：
+### 清晰度与显示选项
+
+默认窗口的图像区域为 992×558。Balanced 和 Clean 均以此为 100% 分辨率，分别使用 12 spp、M=4 和 32 spp、M=8。Fast 降到 40%。展台使用随机平移的 R2 子像素序列。Denoise 切换显示分支，开启时先按每个样本的 RGB 峰值压缩高光，再对显示图抑制孤立亮点和双边滤波。此处理会改变真实高光的亮度。关闭后显示原始线性累积的色调映射结果。保存截图使用当前显示分支。
+
+### 自适应采样与几何引导降噪
+
+静止画面以 [Progressive](../../raytracer/include/rt/progressive.h) 逐像素累计，替代上文的全局除法与显示双边滤波。`Adaptive` 开启时，从第 6 轮开始每两轮检查无纹理 Lambert 像素的亮度样本方差。若 `sqrt(s²/n) < 0.003 + 0.045 * mean` 就停采，之后按实际计数求均值。R2 样本相关，此规则是启发式，可能漏掉罕见高光。已观察到材质切换的像素、贴图、金属、镜面和玻璃采满上限。Fast 默认只有 4 轮，不触发停采。`avg spp` 为实际主射线数除以像素数。
+
+`Denoise` 即时切换原始平均值和高光压缩后的两轮 5×5 À-Trous 输出。滤波间隔为 1、2，以第一交点的深度、法线、反照率、材质及在线亮度方差调权，跨材质像素和非目标表面跳过空间滤波。两种输出在后台同时生成，关闭显示开关仍会计算滤波。拖动预览沿用轻量显示滤波。`--drag-smoke` 使用隐藏窗口，跳过交换缓冲并等待事件最多 4 ms，计数反映纹理更新，不能直接解释为屏幕帧率。
+
+在 `raytracer` 下运行以下独立对照，先用 `build.ps1` 创建 build 目录。
 
 ```powershell
-.\build\viewer.exe --async-smoke --screenshot build\async.ppm
-.\build\viewer.exe --drag-smoke --screenshot build\drag.ppm
+g++ -std=c++17 -O2 -fno-tree-vectorize -Wall -Wextra -Iinclude -Ithird_party tests/progressive_bench.cpp src/stb_image_impl.cpp -o build/progressive_bench.exe
+.\build\progressive_bench.exe
 ```
+
+320×180、M=4、上限 12 spp，固定种子 2026，四次轮换顺序。参考图使用种子 947、64 spp。四组与参考图均使用同一高光压缩，RMSE 在色调映射前计算。计时包含逐轮采样、累积和所选滤波，不含场景初始化、图像写盘和 UI。本机 30 工作线程的单机位记录如下。
+
+| 模式 | 平均 spp | 射线总数 | 耗时中位数 ms | 全图 RMSE |
+|---|---:|---:|---:|---:|
+| 统一 | 12 | 6945639 | 871.25 | 0.016433 |
+| 统一 + À-Trous | 12 | 6945639 | 977.95 | 0.016195 |
+| 自适应 | 8.92 | 5526398 | 738.75 | 0.016740 |
+| 自适应 + À-Trous | 8.92 | 5526398 | 760.20 | 0.016268 |
 
 ## 4. 六组如何复现
 

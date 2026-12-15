@@ -5,6 +5,7 @@
 - 方案原文：[`Mini_Ray_Tracer.html`](Mini_Ray_Tracer.html)
 - 总体计划：[`docs/00-plan.md`](docs/00-plan.md)
 - 进度总表：[`PROGRESS.md`](PROGRESS.md)
+- [展台优化记录（后台渲染、自适应采样与降噪）](docs/progress/06-viewer-optimization.md)
 - 逐部分详细记录：[`docs/progress/`](docs/progress/)
 - 构图参考：[`docs/reference/`](docs/reference/)
 - 最终验收拼图：[`renders/final_contact_sheet.png`](renders/final_contact_sheet.png)
