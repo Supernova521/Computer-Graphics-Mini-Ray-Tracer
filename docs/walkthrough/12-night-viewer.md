@@ -33,20 +33,28 @@
 
 | 位置 | 职责及状态 |
 |---|---|
-| [main（viewer_main.cpp L692）](../../raytracer/src/viewer_main.cpp#L692)、[parseOptions（viewer_main.cpp L65）](../../raytracer/src/viewer_main.cpp#L65) | 解析 `--smoke`、`--hidden`、`--frames`、`--screenshot`，再跑初始化、循环和退出。smoke 创建隐藏窗口，在指定帧抓取整个窗口像素。 |
+| [main](../../raytracer/src/viewer_main.cpp)、[parseOptions](../../raytracer/src/viewer_main.cpp) | 解析常规 smoke 参数，并增加 `--async-smoke` 与 `--drag-smoke` 两条后台交互验收路径。smoke 创建隐藏窗口，并在验收条件满足后抓取整个窗口像素。 |
 | [initialize（viewer_main.cpp L176）](../../raytracer/src/viewer_main.cpp#L176) | 用 GLFW 开 OpenGL 3.3 核心窗口，把上下文设为当前并加载 GLEW 函数，再启动 ImGui 后端。初始图像是一张 1×1 RGBA 纹理。然后建场景、读 HDR、缓存灯基准、建 BVH、设置相机和累加缓冲。 |
 | [initCamera（viewer_main.cpp L279）](../../raytracer/src/viewer_main.cpp#L279)、[applyCamera（viewer_main.cpp L293）](../../raytracer/src/viewer_main.cpp#L293)、[resetCamera（viewer_main.cpp L299）](../../raytracer/src/viewer_main.cpp#L299) | 由初始位置减目标得到轨道偏移。长度是距离，`atan2(off.x,off.z)` 是偏航，`asin(off.y/distance)` 是俯仰。随后用 `Camera::orbit` 重建相机。Reset 复制已存的基准轨道并清空采样。 |
-| [renderWidth（viewer_main.cpp L149）](../../raytracer/src/viewer_main.cpp#L149)、[renderHeight（viewer_main.cpp L152）](../../raytracer/src/viewer_main.cpp#L152)、[resetAccumulation（viewer_main.cpp L365）](../../raytracer/src/viewer_main.cpp#L365) | 前两者以 960×540 为基准，乘分辨率百分比。拖动预览约降至三分之一，并保留最小 160×90。重置时将 Film 和 `samples_` 清零，同时设置渲染参数和相机尺寸。 |
+| [renderWidth](../../raytracer/src/viewer_main.cpp)、[renderHeight](../../raytracer/src/viewer_main.cpp)、[resetAccumulation](../../raytracer/src/viewer_main.cpp) | 前两者以 960×540 为基准，乘分辨率百分比。拖动预览宽度最多 96 px 并保持宽高比。重置时清空 Film 和 `samples_`，同时递增 generation 并请求取消尚未完成的旧任务。 |
 | [applySceneParameters（viewer_main.cpp L311）](../../raytracer/src/viewer_main.cpp#L311)、[applyLightSize（viewer_main.cpp L344）](../../raytracer/src/viewer_main.cpp#L344)、[buildBvh（viewer_main.cpp L352）](../../raytracer/src/viewer_main.cpp#L352) | 按材质名更新玻璃 IOR 和黄铜环粗糙度，把光路、采样和环境选项写入 settings。灯边从原始大小重算，中心固定，调 `L_e A` 保持强度。BVH 在初始化建好，交互开关选择查询后端。 |
-| [drawUI（viewer_main.cpp L471）](../../raytracer/src/viewer_main.cpp#L471)、[updateCameraDrag（viewer_main.cpp L454）](../../raytracer/src/viewer_main.cpp#L454) | ImGui 画左侧图和右侧控件。悬停图像后滚轮可改变相机距离，左键拖动调整偏航和俯仰。拖动开始时清空并切低分辨率，释放后回到常态分辨率重新累加。改曝光会用现有的线性样本重新上传显示颜色。 |
-| [renderOnePass（viewer_main.cpp L378）](../../raytracer/src/viewer_main.cpp#L378) | 进度未达到目标时，以现在的 `samples_` 作 `sampleOffset` 用 CPU 渲染 1 spp。每个像素加到 `accum_`，总样本数加一。拖动时用 4 spp 上限、每着色点 M=1，常态用面板设定值。 |
-| [updateTexture（viewer_main.cpp L406）](../../raytracer/src/viewer_main.cpp#L406) | 每像素取 `accum_/samples_`，然后曝光、ACES、sRGB 和 8 位量化，打包成 RGBA8。`glTexImage2D` 将连续的 CPU 字节交给 OpenGL，ImGui::Image 使用该纹理 ID 把画面画在窗口中。纹理过滤使用 GL_LINEAR，缩放展示时混合相邻像素。 |
-| [run（viewer_main.cpp L613）](../../raytracer/src/viewer_main.cpp#L613) | 每帧轮询系统事件并构建 ImGui 界面，按需计算一轮 CPU 样本，再设置 OpenGL 视口、清屏、绘制 ImGui 数据。普通模式交换缓冲显示；smoke 在交换前用 `glReadPixels` 读取当前完整画面。 |
+| [drawUI](../../raytracer/src/viewer_main.cpp)、[updateCameraDrag](../../raytracer/src/viewer_main.cpp) | ImGui 画左侧图和右侧控件。悬停图像后滚轮可改变相机距离，左键拖动调整偏航和俯仰。拖动时切到低分辨率预览，释放后回到常态分辨率重新累加。参数变化只标记场景过期，等待后台任务退出后再安全更新共享场景。 |
+| [renderInteractiveFrame](../../raytracer/src/viewer_main.cpp)、[launchBackgroundPass](../../raytracer/src/viewer_main.cpp)、[collectBackgroundPass](../../raytracer/src/viewer_main.cpp) | UI 线程只轮询后台 pass；渲染任务捕获当前相机、采样设置和 generation。机位或参数变化后会设置取消标志，过期结果即使稍后返回也不会并入新图。工作线程通过原子行索引动态领取渲染行，减少静态分块造成的尾部等待。 |
+| [renderOnePass](../../raytracer/src/viewer_main.cpp) | 保留同步 smoke 路径用于基础验收；每轮仍渲染 1 spp 并累加到 `accum_`。普通交互路径不再在 UI 线程执行整轮光追。 |
+| [updateTexture](../../raytracer/src/viewer_main.cpp) | 每像素取 `accum_/samples_`，然后曝光、ACES、sRGB 和 8 位量化，打包成 RGBA8 上传给 OpenGL。 |
+| [run](../../raytracer/src/viewer_main.cpp) | 普通模式持续处理事件、绘制 UI 并轮询后台任务；同步 smoke 保留基础验收路径。`--async-smoke` 走与交互相同的后台完整累积，`--drag-smoke` 自动连续改变机位约 2 秒，统计低分辨率预览发布次数，并检查松手后恢复正常分辨率。底部进度条显示已完成 pass 数。 |
 | [saveScreenshot（viewer_main.cpp L434）](../../raytracer/src/viewer_main.cpp#L434)、[shutdown（viewer_main.cpp L675）](../../raytracer/src/viewer_main.cpp#L675) | 保存按钮把 CPU 累加图均值写成 PPM，画面只包括渲染图；smoke 的窗口读回还含面板，写盘时反转行序。退出时依次删除 GL 纹理、释放 ImGui 后端和上下文、销毁窗口并终止 GLFW。 |
 
 ### 哪些地方可以联系到以前的 OpenGL 作业
 
-窗口事件、视口、二维纹理上传和 ImGui 后端仍走 OpenGL。球三角形求交、BVH、BRDF、阴影与折射都在 CPU 的 C++ 循环中算完，GPU 收到的是已经编码的画面。此处使用的展示 shader 由 ImGui OpenGL3 后端提供，相关编译单元在 [build.ps1 的 Build-Target（build.ps1 L50）](../../raytracer/scripts/build.ps1#L50) 及 `-Viewer` 分支中一同编译。交互时每帧只追踪约 12 毫秒，画面从上往下补齐，窗口在出图期间仍能响应。拖动相机时保留上一张画面，停住后再按新机位重算。大分辨率、关闭 BVH 或提高灯面样本仍会让整张图更慢补完。
+窗口事件、视口、二维纹理上传和 ImGui 后端仍走 OpenGL。球三角形求交、BVH、BRDF、阴影与折射都在 CPU 上完成，但整轮光追现在运行在后台任务中，因此 UI 线程可以持续处理输入和重绘。连续拖动时使用低分辨率预览；新机位最短提交间隔为 33 ms。相机或参数再次变化会取消失效工作，并通过 generation 丢弃已经过期的返回结果。隐藏 smoke 会关闭垂直同步并用短事件等待驱动循环，因此 `--drag-smoke` 输出的 preview 次数只表示后台结果发布次数，不能当作显示器 FPS。
+
+后台路径可直接用以下两条命令验收：
+
+```powershell
+.\build\viewer.exe --async-smoke --screenshot build\async.ppm
+.\build\viewer.exe --drag-smoke --screenshot build\drag.ppm
+```
 
 ## 4. 六组如何复现
 
