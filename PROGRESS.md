@@ -3,7 +3,7 @@
 > 本文件是全局进度索引；每个部分的详细说明（逐文件、逐段作用、测试结果、问题修复）在 `docs/progress/` 下。
 > 方案原文：`project/Mini_Ray_Tracer.html`；总体计划：`docs/00-plan.md`。
 
-[十二步源码导读](docs/walkthrough/00-start.md) · [实现审阅与复验](docs/walkthrough/13-verification.md) · [步骤 13–16 光学与灯光](docs/progress/07-steps-13-16.md)
+[十二步源码导读](docs/walkthrough/00-start.md) · [实现审阅与复验](docs/walkthrough/13-verification.md) · [步骤 13–16 光学与灯光](docs/progress/07-steps-13-16.md) · [步骤 17–20 性能与加速结构](docs/progress/08-steps-17-20.md)
 
 ## 12 步实施状态
 
@@ -33,6 +33,17 @@
 
 专项验证 `verify_optics.py` 为 **28/28 必需检查通过**，完整说明见 [07-steps-13-16.md](docs/progress/07-steps-13-16.md)。旧的 `renders/final/` 作为步骤 12 基准保留。
 
+## 扩展步骤 17–20（2026-12-21 完成）
+
+| 步骤 | 内容 | 状态 | 验收产物 |
+|---:|---|---|---|
+| 17 | 近端优先遮挡遍历、固定顺序对照、最近命中单独计时 | ✅ 已完成 | [遮挡表](renders/extension/step17/occlusion_summary.csv)、[耗时图](renders/extension/step17/step17_occlusion.png) |
+| 18 | 16 桶 SAH、退化回退、树校验、两个入口接入 | ✅ 已完成 | [树统计表](renders/extension/step18/bvh_tree_stats.csv) |
+| 19 | 行/分块调度、线程与阶段计时、过期任务丢弃 | ✅ 已完成 | [18 组调度表](renders/extension/step19/schedule_compare.csv)、[viewer 日志](renders/extension/step19/viewer_timing.log) |
+| 20 | 暴力/中位数/SAH 固定射线与整帧对照 | ✅ 已完成 | [总表](renders/extension/step20/bvh_compare.csv)、[耗时图](renders/extension/step20/step20_frame_times.png)、[差异图](renders/extension/step20/step20_diff_sheet.png) |
+
+专项验证 `verify_phase2_extension.py` 为 **29/29 必需检查通过**（另有 3 项 viewer 日志检查也通过）；完整说明见 [08-steps-17-20.md](docs/progress/08-steps-17-20.md) 与 [bvh_report.md](renders/extension/bvh_report.md)。
+
 ## 当前可运行功能
 
 下面的命令都在 `project` 目录执行。
@@ -41,7 +52,7 @@
 # 构建
 powershell -ExecutionPolicy Bypass -File raytracer\scripts\build.ps1
 
-# 单元测试（步骤 1–16；当前累计 6226 项检查）
+# 单元测试（步骤 1–20；当前累计 6292 项检查）
 .\raytracer\build\rt_selftest.exe
 
 # 重现第 1 部分全部图与验证
@@ -62,6 +73,9 @@ powershell -ExecutionPolicy Bypass -File raytracer\scripts\run_final.ps1
 # 步骤 13–16：光学与灯光全部图、展台截图、自测与图像验证
 powershell -ExecutionPolicy Bypass -File raytracer\scripts\run_extension_optics.ps1
 
+# 步骤 17–20：遮挡/SAH/调度/三后端对照与自动验证（整帧暴力对照需数分钟）
+powershell -ExecutionPolicy Bypass -File raytracer\scripts\run_extension_bvh.ps1
+
 # 步骤 12：交互展台（构建时复制 GLFW、GLEW DLL，再做隐藏窗口截图）
 powershell -ExecutionPolicy Bypass -File raytracer\scripts\build.ps1 -Viewer
 Push-Location raytracer
@@ -77,7 +91,7 @@ cd raytracer
 
 ## 验证快照
 
-- 单元测试：`checks 6226 / failures 0`（步骤 1–16）
+- 单元测试：`checks 6292 / failures 0`（步骤 1–20）
 - 球体圆度：16:9 = 164×164，9:16 = 290×290
 - 图元顺序反转：`max diff = 0`
 - 棋格 UV 预测：总体 98.06%，对角线两侧 99.30% / 96.87%
@@ -96,14 +110,19 @@ cd raytracer
 - 步骤 15：纯金属高光覆盖 2.09% → 9.16% → 17.38%（粗糙度 0.12/0.30/0.55）；旧参数 28.73%
 - 步骤 16：主灯 600、灯面 2.2×1.6、曝光 1.0；灯面 ×0.75/1.0/1.5 时 `Le×A` 保持 (600,516,420)，`Le` 为 303.030/170.455/75.758
 - 步骤 13–16：`verify_optics.py` 28/28 必需检查通过；展台截图 1400×820 正常
-- 性能提示：新默认启用玻璃透射阴影后，整帧渲染明显慢于二值阴影；步骤 17/19 会继续优化遮挡查询与调度
+- 步骤 17：遮挡三类结果差异 0；近端优先 AABB 测试 211,834 → 208,798；最近命中 1024 射线加速 110.88×、差异 0
+- 步骤 18：12 棵树全部校验通过；星图室 median/SAH 节点 16,383/17,953、最大深度 13/19、建树 8.11/24.30 ms
+- 步骤 19：3 调度 × 3 线程的 18 组图像哈希一致；viewer 静止 pass 的 trace 占 91.5–97.8%、worker 启动 <2%、纹理上传 2–6%；拖动预览与恢复过程见 [viewer_drag.log](renders/extension/step19/viewer_drag.log)（42 次预览/2 秒，常驻池原型未保留）；Reset camera 时过期任务丢弃 1 个
+- 步骤 20：4 组 × 4096 射线与整帧逐像素一致；星图室 SAH 比 median 快约 10×，hand1/hand16 的 SAH 纯渲染略慢且建树合计更高
+- 步骤 17–20：`verify_phase2_extension.py` 29/29 必需检查通过；展台截图 1400×820 正常
+- 性能提示：默认透射阴影比二值阴影慢，透射路径仍按多界面最近命中处理；二值遮挡和加速结构对照结果在 `renders/extension/bvh_report.md`
 
 ## 目录导航
 
 - `raytracer/include/rt/`：全部渲染器头文件（含逐段中文注释）
 - `raytracer/src/main.cpp`：离线 CLI
 - `raytracer/tests/rt_selftest.cpp`：数值单元测试
-- `raytracer/scripts/`：构建、复现、图像验证脚本（含 `run_extension_optics.ps1`、`verify_optics.py`）
+- `raytracer/scripts/`：构建、复现、图像验证脚本（含 `run_extension_optics.ps1`、`run_extension_bvh.ps1`、`verify_phase2_extension.py`）
 - `raytracer/assets/`：导出的手部网格、HDR 环境
-- `renders/`：所有渲染结果；步骤 13–16 的新产物在 `renders/extension/`
+- `renders/`：所有渲染结果；步骤 13–20 的新产物在 `renders/extension/`
 - `docs/reference/`：方案纯文本、两张构图参考图

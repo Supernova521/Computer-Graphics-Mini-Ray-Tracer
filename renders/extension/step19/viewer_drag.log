@@ -1,0 +1,62 @@
+﻿OpenGL: 3.3.0 NVIDIA 617.42
+environment loaded: 1024x512 intensity=0.75
+scene primitives: 39899, BVH nodes: 16383 (11.81 ms)
+pass[async] n=1 total=13.52 ms startup=6.04 trace=12.64 accumulate=0.09 denoise=0.00 upload=0.65 threads=30 size=96x54
+pass[async] n=1 total=27.22 ms startup=6.03 trace=26.39 accumulate=0.08 denoise=0.00 upload=0.75 threads=30 size=96x54
+pass[async] n=1 total=28.29 ms startup=5.89 trace=27.48 accumulate=0.09 denoise=0.00 upload=0.77 threads=30 size=96x54
+pass[async] n=1 total=30.78 ms startup=7.76 trace=29.80 accumulate=0.11 denoise=0.00 upload=0.60 threads=30 size=96x54
+pass[async] n=1 total=37.80 ms startup=10.41 trace=36.81 accumulate=0.11 denoise=0.00 upload=0.61 threads=30 size=96x54
+pass[async] n=1 total=38.35 ms startup=9.37 trace=37.30 accumulate=0.09 denoise=0.00 upload=0.74 threads=30 size=96x54
+pass[async] n=1 total=42.78 ms startup=14.91 trace=41.91 accumulate=0.14 denoise=0.00 upload=0.67 threads=30 size=96x54
+pass[async] n=1 total=39.16 ms startup=10.29 trace=37.75 accumulate=0.14 denoise=0.00 upload=1.11 threads=30 size=96x54
+pass[async] n=1 total=39.43 ms startup=9.54 trace=37.93 accumulate=0.13 denoise=0.00 upload=0.60 threads=30 size=96x54
+pass[async] n=1 total=26.33 ms startup=10.60 trace=24.56 accumulate=0.16 denoise=0.00 upload=1.25 threads=30 size=96x54
+pass[async] n=1 total=25.98 ms startup=11.23 trace=24.62 accumulate=0.12 denoise=0.00 upload=0.61 threads=30 size=96x54
+pass[async] n=1 total=42.09 ms startup=10.02 trace=40.80 accumulate=0.14 denoise=0.00 upload=0.69 threads=30 size=96x54
+pass[async] n=1 total=41.72 ms startup=11.55 trace=40.42 accumulate=0.14 denoise=0.00 upload=0.98 threads=30 size=96x54
+pass[async] n=1 total=44.51 ms startup=10.93 trace=43.08 accumulate=0.14 denoise=0.00 upload=0.88 threads=30 size=96x54
+pass[async] n=1 total=42.38 ms startup=9.37 trace=40.79 accumulate=0.12 denoise=0.00 upload=0.65 threads=30 size=96x54
+pass[async] n=1 total=43.47 ms startup=10.85 trace=41.97 accumulate=0.13 denoise=0.00 upload=1.62 threads=30 size=96x54
+pass[async] n=1 total=48.45 ms startup=17.20 trace=46.85 accumulate=0.13 denoise=0.00 upload=1.37 threads=30 size=96x54
+pass[async] n=1 total=47.46 ms startup=10.74 trace=45.85 accumulate=0.24 denoise=0.00 upload=1.35 threads=30 size=96x54
+pass[async] n=1 total=42.38 ms startup=10.00 trace=40.84 accumulate=0.17 denoise=0.00 upload=0.71 threads=30 size=96x54
+pass[async] n=1 total=45.37 ms startup=10.33 trace=43.83 accumulate=0.14 denoise=0.00 upload=1.41 threads=30 size=96x54
+pass[async] n=1 total=28.93 ms startup=10.54 trace=27.75 accumulate=0.14 denoise=0.00 upload=0.69 threads=30 size=96x54
+pass[async] n=1 total=52.73 ms startup=10.27 trace=51.53 accumulate=0.07 denoise=0.00 upload=0.74 threads=30 size=96x54
+pass[async] n=1 total=46.98 ms startup=9.49 trace=45.86 accumulate=0.14 denoise=0.00 upload=1.21 threads=30 size=96x54
+pass[async] n=1 total=47.40 ms startup=9.30 trace=46.03 accumulate=0.19 denoise=0.00 upload=1.41 threads=30 size=96x54
+pass[async] n=1 total=28.59 ms startup=10.92 trace=27.13 accumulate=0.15 denoise=0.00 upload=0.70 threads=30 size=96x54
+pass[async] n=1 total=46.98 ms startup=10.11 trace=45.55 accumulate=0.15 denoise=0.00 upload=0.71 threads=30 size=96x54
+pass[async] n=1 total=25.67 ms startup=9.55 trace=23.61 accumulate=0.16 denoise=0.00 upload=1.31 threads=30 size=96x54
+pass[async] n=1 total=27.96 ms startup=10.82 trace=26.40 accumulate=0.16 denoise=0.00 upload=1.23 threads=30 size=96x54
+pass[async] n=1 total=25.30 ms startup=10.08 trace=24.06 accumulate=0.13 denoise=0.00 upload=0.61 threads=30 size=96x54
+pass[async] n=1 total=39.32 ms startup=10.21 trace=38.20 accumulate=0.14 denoise=0.00 upload=0.64 threads=30 size=96x54
+pass[async] n=1 total=29.55 ms startup=10.69 trace=28.28 accumulate=0.15 denoise=0.00 upload=1.19 threads=30 size=96x54
+pass[async] n=1 total=28.28 ms startup=14.33 trace=26.74 accumulate=0.18 denoise=0.00 upload=1.29 threads=30 size=96x54
+pass[async] n=1 total=30.24 ms startup=12.22 trace=28.40 accumulate=0.19 denoise=0.00 upload=0.71 threads=30 size=96x54
+pass[async] n=1 total=27.76 ms startup=13.69 trace=26.43 accumulate=0.16 denoise=0.00 upload=0.77 threads=30 size=96x54
+pass[async] n=1 total=26.58 ms startup=9.52 trace=25.05 accumulate=0.16 denoise=0.00 upload=1.32 threads=30 size=96x54
+pass[async] n=1 total=29.90 ms startup=10.34 trace=28.26 accumulate=0.09 denoise=0.00 upload=0.78 threads=30 size=96x54
+pass[async] n=1 total=45.71 ms startup=9.61 trace=44.64 accumulate=0.13 denoise=0.00 upload=0.84 threads=30 size=96x54
+pass[async] n=1 total=27.07 ms startup=9.39 trace=25.70 accumulate=0.15 denoise=0.00 upload=0.83 threads=30 size=96x54
+pass[async] n=1 total=31.83 ms startup=11.13 trace=30.46 accumulate=0.15 denoise=0.00 upload=0.84 threads=30 size=96x54
+pass[async] n=1 total=45.65 ms startup=9.75 trace=44.30 accumulate=0.15 denoise=0.00 upload=1.26 threads=30 size=96x54
+pass[async] n=1 total=47.92 ms startup=10.84 trace=46.42 accumulate=0.15 denoise=0.00 upload=1.21 threads=30 size=96x54
+pass[async] n=1 total=44.00 ms startup=9.73 trace=42.43 accumulate=0.13 denoise=0.00 upload=0.77 threads=30 size=96x54
+drag: 42 previews in 2.002 s
+pass[async] n=1 total=1500.88 ms startup=7.97 trace=1446.64 accumulate=12.53 denoise=20.11 upload=36.33 threads=30 size=992x558
+restored 992x558 in 1.544 s
+pass[async] n=2 total=1494.37 ms startup=5.22 trace=1459.40 accumulate=8.35 denoise=23.52 upload=35.33 threads=30 size=992x558
+pass[async] n=3 total=1436.09 ms startup=5.71 trace=1401.88 accumulate=7.87 denoise=23.03 upload=35.17 threads=30 size=992x558
+pass[async] n=4 total=3013.93 ms startup=5.74 trace=2980.55 accumulate=7.56 denoise=22.64 upload=35.86 threads=30 size=992x558
+pass[async] n=5 total=1498.19 ms startup=5.66 trace=1465.45 accumulate=7.22 denoise=22.21 upload=33.14 threads=30 size=992x558
+pass[async] n=6 total=1458.16 ms startup=5.58 trace=1424.35 accumulate=8.04 denoise=22.46 upload=33.45 threads=30 size=992x558
+pass[async] n=7 total=987.11 ms startup=5.33 trace=951.54 accumulate=7.69 denoise=24.67 upload=45.06 threads=30 size=992x558
+pass[async] n=8 total=939.93 ms startup=6.37 trace=902.96 accumulate=7.50 denoise=25.53 upload=35.65 threads=30 size=992x558
+pass[async] n=9 total=931.24 ms startup=6.12 trace=896.40 accumulate=7.03 denoise=24.66 upload=39.31 threads=30 size=992x558
+pass[async] n=10 total=946.17 ms startup=5.92 trace=909.77 accumulate=7.24 denoise=25.06 upload=44.17 threads=30 size=992x558
+pass[async] n=11 total=1077.18 ms startup=8.22 trace=1038.54 accumulate=7.77 denoise=27.42 upload=39.81 threads=30 size=992x558
+pass[async] n=12 total=1404.89 ms startup=8.53 trace=1365.84 accumulate=7.91 denoise=27.63 upload=41.09 threads=30 size=992x558
+viewer_summary: samples=12 target=12 size=992x558 stale_results_dropped=1
+saved ..\renders\extension\step19\viewer_drag.ppm (1400x820)
+saved ..\renders\extension\step19\viewer_drag.png (1400x820)

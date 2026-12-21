@@ -1,0 +1,5 @@
+﻿schedulebench: role=static_rows_t1 schedule=rows threads=1(actual 1) size=320x180 passes=6 M=4
+first: total=2326.996 ms setup=2.462 render=2308.161 startup=2.779 trace=2305.251 accumulate=2.105 denoise=14.267
+steady: total=2301.517 ms setup=0.082 render=2277.256 startup=0.294 trace=2276.789 accumulate=0.712 denoise=18.937
+peak_working_set=40.11 MB raw_hash=0x2d6dcf9da471cdfd display_hash=0x8d27494e8e776a5f
+wrote ..\renders\extension\step19\runs\static_rows_t1.csv

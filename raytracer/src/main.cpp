@@ -29,12 +29,21 @@
 #include "rt/scenes.h"
 #include "rt/night_scene.h"
 #include "rt/bench.h"
+#include "rt/progressive.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace {
 
@@ -44,7 +53,10 @@ void printUsage() {
       "mini ray tracer (night chart room)\n"
       "usage:\n"
       "  raytracer render [options]\n"
-      "  raytracer bench  [options]\n"
+      "  raytracer bench  [--mode phase3|occlusion|compare] [options]\n"
+      "  raytracer bvhcheck [--leaf 6] [--csv path]\n"
+      "  raytracer schedulebench [--preview 0|1] [--schedule rows|16x16|32x16]\n"
+      "                            [--threads N] [--passes N] [--csv path]\n"
       "  raytracer envprobe --env <hdr>\n"
       "  raytracer envdump  --env <hdr> --out <ppm>\n"
       "options:\n"
@@ -65,6 +77,8 @@ void printUsage() {
       "  --mirror <0|1> --glass <0|1>              enable mirror / glass recursion\n"
       "  --bvh <0|1>                               use BVH backend\n"
       "  --leaf <int>                              BVH leaf size (default 6)\n"
+      "  --bvh-strategy <median|sah>               BVH build strategy (default median)\n"
+      "  --schedule <rows|16x16|32x16>             render task scheduler (steps 19)\n"
       "  --depth <int>                             max recursion depth\n"
       "  --ior <float>                             glass IOR (glass/glassshadow/night)\n"
       "  --roughness <float>                       metal roughness / night outer-ring roughness\n"
@@ -91,9 +105,15 @@ void printUsage() {
       "  --env-rotation <deg> --env-intensity <f>  environment controls\n"
       "\n"
       "bench options:\n"
+      "  --mode <phase3|occlusion|compare>         benchmark suite (default phase3)\n"
       "  --hands <1,4,16>                          hand array sizes\n"
       "  --rays <int> --reps <int>                 rays per backend / repetitions\n"
-      "  --csv <path>                              output CSV\n");
+      "  --csv <path>                              output CSV\n"
+      "  --rays-csv <path> --closest-csv <path>    occlusion per-ray / closest CSV\n"
+      "  --closest-rays <int>                      camera rays for closest-hit timing\n"
+      "  --include-night <0|1>                     compare mode: include night scene\n"
+      "  --raw-csv <path> --image-dir <dir>        compare mode: raw times / frame images\n"
+      "  --frame-reps <int>                        compare mode: frame repetitions (alias --reps)\n");
 }
 
 // 读取 "选项 值" 形式的参数；找不到返回 fallback。
@@ -146,6 +166,71 @@ rt::ShadowMode parseShadowMode(const std::string &s) {
   return rt::ShadowMode::Transmissive;
 }
 
+// 解析 BVH 构建策略（步骤 18）。
+rt::BvhSplitMode parseBvhSplitMode(const std::string &s) {
+  if (s == "sah" || s == "SAH" || s == "1") {
+    return rt::BvhSplitMode::Sah;
+  }
+  return rt::BvhSplitMode::Median;
+}
+
+const char *bvhSplitModeName(rt::BvhSplitMode mode) {
+  return mode == rt::BvhSplitMode::Sah ? "sah" : "median";
+}
+
+// 解析渲染任务调度方式（步骤 19）。
+rt::RenderSchedule parseSchedule(const std::string &s) {
+  if (s == "16x16" || s == "tiles16" || s == "tile16") {
+    return rt::RenderSchedule::Tiles16x16;
+  }
+  if (s == "32x16" || s == "tiles32" || s == "tile32") {
+    return rt::RenderSchedule::Tiles32x16;
+  }
+  return rt::RenderSchedule::Rows;
+}
+
+const char *scheduleName(rt::RenderSchedule schedule) {
+  switch (schedule) {
+    case rt::RenderSchedule::Tiles16x16:
+      return "16x16";
+    case rt::RenderSchedule::Tiles32x16:
+      return "32x16";
+    case rt::RenderSchedule::Rows:
+    default:
+      return "rows";
+  }
+}
+
+double peakWorkingSetMB() {
+#if defined(_WIN32)
+  PROCESS_MEMORY_COUNTERS counters{};
+  if (GetProcessMemoryInfo(GetCurrentProcess(), &counters,
+                           sizeof(counters))) {
+    return static_cast<double>(counters.PeakWorkingSetSize) /
+           (1024.0 * 1024.0);
+  }
+#endif
+  return 0.0;
+}
+
+// FNV-1a over the exact float bit patterns of a Film. Used to prove that
+// thread count and task schedule do not change the rendered result.
+uint64_t hashFilm(const rt::Film &film) {
+  uint64_t hash = 1469598103934665603ULL;
+  for (const glm::vec3 &pixel : film.pixels) {
+    for (int channel = 0; channel < 3; ++channel) {
+      const float value = pixel[channel];
+      uint32_t bits = 0;
+      std::memcpy(&bits, &value, sizeof(bits));
+      for (int byte = 0; byte < 4; ++byte) {
+        hash ^= static_cast<uint64_t>((bits >> (8 * byte)) & 0xFFu);
+        hash *= 1099511628211ULL;
+      }
+    }
+  }
+  return hash;
+}
+
 // 把字符串调试模式转成枚举。
 rt::DebugMode parseDebug(const std::string &s) {
   if (s == "dir" || s == "direction") return rt::DebugMode::Direction;
@@ -188,9 +273,188 @@ std::vector<int> parseIntList(const std::string &s) {
 }
 
 // ---------------------------------------------------------------------------
+//  bench --mode occlusion：步骤 17 的遮挡遍历对照
+// ---------------------------------------------------------------------------
+int runOcclusionBench(int argc, char **argv) {
+  const int rays = std::max(1, getInt(argc, argv, "--rays", 512));
+  const int reps = std::max(1, getInt(argc, argv, "--reps", 5));
+  const int closestRays =
+      std::max(0, getInt(argc, argv, "--closest-rays", 1024));
+  const uint64_t seed = static_cast<uint64_t>(
+      std::strtoull(getArg(argc, argv, "--seed", "2026").c_str(), nullptr, 10));
+  const int width = std::max(1, getInt(argc, argv, "--width", 320));
+  const int height = std::max(1, getInt(argc, argv, "--height", 180));
+  const std::string summaryPath =
+      getArg(argc, argv, "--csv",
+             "../renders/extension/step17/occlusion_summary.csv");
+  const std::string raysPath =
+      getArg(argc, argv, "--rays-csv",
+             "../renders/extension/step17/occlusion_rays.csv");
+  const std::string closestPath =
+      getArg(argc, argv, "--closest-csv",
+             "../renders/extension/step17/closest_queries.csv");
+
+  rt::SceneSetup setup = rt::makeNightScene(
+      1.5f, rt::NightBrassRoughness(), rt::nightLightingPreset("final"),
+      glm::vec3(0.0f));
+  setup.scene.buildBvh(6, rt::BvhSplitMode::Median);
+  setup.camera.setViewport(width, height);
+
+  std::printf("occlusion benchmark: rays/group=%d reps=%d closest_rays=%d "
+              "bvh=median leaf=6\n",
+              rays, reps, closestRays);
+  const rt::OcclusionBenchmark benchmark = rt::benchmarkOcclusions(
+      setup.scene, setup.camera, rays, closestRays, reps, seed);
+  std::printf("\nsurface rays brute_ms fixed_ms near_ms brute_prim/ray "
+              "fixed_aabb/ray fixed_prim/ray near_aabb/ray near_prim/ray "
+              "mismatches(fixed/near/fixed-near)\n");
+  bool allMatch = true;
+  for (const rt::OcclusionGroupBench &g : benchmark.groups) {
+    std::printf("%-6s %4d %8.3f %8.3f %8.3f %14.2f %14.2f %14.2f %13.2f "
+                "%13.2f %d/%d/%d\n",
+                g.surface.c_str(), g.rays, g.bruteMs, g.fixedMs, g.nearMs,
+                g.brutePrimPerRay, g.fixedAabbPerRay, g.fixedPrimPerRay,
+                g.nearAabbPerRay, g.nearPrimPerRay,
+                g.fixedMismatchesVsBrute, g.nearMismatchesVsBrute,
+                g.fixedVsNearMismatches);
+    allMatch = allMatch &&
+               g.fixedMismatchesVsBrute == 0 &&
+               g.nearMismatchesVsBrute == 0 &&
+               g.fixedVsNearMismatches == 0;
+  }
+  const rt::ClosestQueryBench &closest = benchmark.closest;
+  std::printf("closestHit: rays=%d brute=%.3f ms bvh=%.3f ms speedup=%.2fx "
+              "mismatches=%d\n",
+              closest.rays, closest.bruteMs, closest.bvhMs, closest.speedup,
+              closest.mismatches);
+  allMatch = allMatch && closest.mismatches == 0;
+
+  ensureParentDirectory(summaryPath);
+  ensureParentDirectory(raysPath);
+  ensureParentDirectory(closestPath);
+  std::string error;
+  if (!rt::writeOcclusionSummaryCsv(summaryPath, benchmark, error) ||
+      !rt::writeOcclusionRaysCsv(raysPath, benchmark, error) ||
+      !rt::writeClosestQueryCsv(closestPath, closest, error)) {
+    std::fprintf(stderr, "failed to write occlusion CSV: %s\n", error.c_str());
+    return 5;
+  }
+  std::printf("wrote %s\nwrote %s\nwrote %s\n", summaryPath.c_str(),
+              raysPath.c_str(), closestPath.c_str());
+  return allMatch ? 0 : 6;
+}
+
+// ---------------------------------------------------------------------------
+//  bench --mode compare：步骤 20 的暴力 / 中位数 BVH / SAH 对照
+// ---------------------------------------------------------------------------
+int runCompareBench(int argc, char **argv) {
+  const std::string meshPath =
+      getArg(argc, argv, "--mesh", "assets/hand_static.mesh");
+  rt::TriangleMesh mesh;
+  std::string error;
+  if (!rt::loadRtMesh(meshPath, mesh, error)) {
+    std::fprintf(stderr, "cannot load hand mesh: %s\n", error.c_str());
+    return 4;
+  }
+  const std::vector<int> hands =
+      parseIntList(getArg(argc, argv, "--hands", "1,4,16"));
+  const bool includeNight = getInt(argc, argv, "--include-night", 1) != 0;
+  const int rays = std::max(1, getInt(argc, argv, "--rays", 4096));
+  const int reps = std::max(
+      1, getInt(argc, argv, "--frame-reps", getInt(argc, argv, "--reps", 5)));
+  const int width = std::max(1, getInt(argc, argv, "--width", 160));
+  const int height = std::max(1, getInt(argc, argv, "--height", 90));
+  const int threads = getInt(argc, argv, "--threads", 4);
+  const int spp = std::max(1, getInt(argc, argv, "--spp", 1));
+  const int leaf = std::max(1, getInt(argc, argv, "--leaf", 6));
+  const uint64_t seed = static_cast<uint64_t>(
+      std::strtoull(getArg(argc, argv, "--seed", "2026").c_str(), nullptr, 10));
+  const std::string csvPath =
+      getArg(argc, argv, "--csv",
+             "../renders/extension/step20/bvh_compare.csv");
+  const std::string rawCsvPath =
+      getArg(argc, argv, "--raw-csv",
+             "../renders/extension/step20/bvh_compare_raw.csv");
+  const std::string raysCsvPath =
+      getArg(argc, argv, "--rays-csv",
+             "../renders/extension/step20/bvh_rays.csv");
+  const std::string imageDir =
+      getArg(argc, argv, "--image-dir",
+             "../renders/extension/step20/images");
+
+  std::printf("compare benchmark: hands=%zu night=%d rays=%d frame_reps=%d "
+              "viewport=%dx%d threads=%d spp=%d leaf=%d\n",
+              hands.size(), includeNight ? 1 : 0, rays, reps, width, height,
+              threads, spp, leaf);
+  std::printf("frame settings: area light off, HDR off, binary shadows, "
+              "main point light for night\n");
+
+  const rt::BvhCompareBenchmark benchmark = rt::benchmarkBvhCompare(
+      mesh, hands, includeNight, rays, reps, width, height, threads, spp, leaf,
+      seed);
+
+  ensureParentDirectory(csvPath);
+  ensureParentDirectory(rawCsvPath);
+  ensureParentDirectory(raysCsvPath);
+  if (!rt::writeBvhCompareSummaryCsv(csvPath, benchmark, error) ||
+      !rt::writeBvhCompareRawCsv(rawCsvPath, benchmark, error) ||
+      !rt::writeBvhCompareRaysCsv(raysCsvPath, benchmark, error)) {
+    std::fprintf(stderr, "failed to write compare CSV: %s\n", error.c_str());
+    return 5;
+  }
+
+  if (!imageDir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(imageDir, ec);
+    for (const rt::BvhCompareImage &image : benchmark.images) {
+      const std::string stem = imageDir + "/" + "compare_" +
+          benchmark.groups[static_cast<size_t>(image.group)].name + "_" +
+          rt::bvhCompareBackendName(image.backend);
+      image.film.savePPM(stem + ".ppm", 1.0f, rt::ToneMapMode::ACES);
+      image.film.savePFM(stem + ".pfm");
+    }
+  }
+
+  bool allMatch = true;
+  std::printf("\ngroup primitives brute_ms median_ms sah_ms "
+              "median_x sah_x ray_mismatches(m/s/s-m) "
+              "frame_diff_pixels(m/s/s-m)\n");
+  for (const rt::BvhCompareGroupRow &g : benchmark.groups) {
+    const double medianSpeedup =
+        g.medianFrameMs > 1e-9 ? g.bruteFrameMs / g.medianFrameMs : 0.0;
+    const double sahSpeedup =
+        g.sahFrameMs > 1e-9 ? g.bruteFrameMs / g.sahFrameMs : 0.0;
+    std::printf("%-6s %10d %9.3f %9.3f %9.3f %8.2fx %7.2fx "
+                "%d/%d/%d %d/%d/%d\n",
+                g.name.c_str(), g.primitives, g.bruteFrameMs, g.medianFrameMs,
+                g.sahFrameMs, medianSpeedup, sahSpeedup,
+                g.medianRayMismatches, g.sahRayMismatches,
+                g.sahMedianRayMismatches, g.medianFrameDiffPixels,
+                g.sahFrameDiffPixels, g.sahMedianFrameDiffPixels);
+    if (!g.medianTreeValid || !g.sahTreeValid ||
+        g.medianRayMismatches != 0 || g.sahRayMismatches != 0 ||
+        g.sahMedianRayMismatches != 0 || g.medianFrameDiffPixels != 0 ||
+        g.sahFrameDiffPixels != 0 || g.sahMedianFrameDiffPixels != 0) {
+      allMatch = false;
+    }
+  }
+  std::printf("wrote %s\nwrote %s\nwrote %s\nwrote %s\n", csvPath.c_str(),
+              rawCsvPath.c_str(), raysCsvPath.c_str(), imageDir.c_str());
+  return allMatch ? 0 : 6;
+}
+
+// ---------------------------------------------------------------------------
 //  bench 子命令：1/4/16 只手阵列的暴力 vs BVH 射线级基准
 // ---------------------------------------------------------------------------
 int runBench(int argc, char **argv) {
+  const std::string mode = getArg(argc, argv, "--mode", "phase3");
+  if (mode == "occlusion") {
+    return runOcclusionBench(argc, argv);
+  }
+  if (mode == "compare") {
+    return runCompareBench(argc, argv);
+  }
+
   const std::string meshPath =
       getArg(argc, argv, "--mesh", "assets/hand_static.mesh");
   rt::TriangleMesh mesh;
@@ -240,6 +504,336 @@ int runBench(int argc, char **argv) {
   const bool allMatch = std::all_of(rows.begin(), rows.end(),
                                     [](const rt::BenchRow &row) { return row.identical; });
   return !rows.empty() && allMatch ? 0 : 6;
+}
+
+// ---------------------------------------------------------------------------
+//  bvhcheck：步骤 18 的建树统计与结构验证
+// ---------------------------------------------------------------------------
+struct BvhCheckRow {
+  std::string caseName;
+  std::string strategy;
+  int primitives = 0;
+  int nodes = 0;
+  int leaves = 0;
+  int maxDepth = 0;
+  double averageLeafSize = 0.0;
+  int maxLeafPrimitives = 0;
+  int leafSize = 6;
+  double buildMs = 0.0;
+  bool sahUsed = false;
+  bool valid = false;
+  int stackCapacity = 0;
+  std::string error;
+};
+
+int runBvhCheck(int argc, char **argv) {
+  const int leafSize = std::max(1, getInt(argc, argv, "--leaf", 6));
+  const std::string meshPath =
+      getArg(argc, argv, "--mesh", "assets/hand_static.mesh");
+  const std::string csvPath =
+      getArg(argc, argv, "--csv",
+             "../renders/extension/step18/bvh_tree_stats.csv");
+
+  struct Case {
+    std::string name;
+    rt::Scene scene;
+  };
+  std::vector<Case> cases;
+  cases.reserve(8);
+
+  {
+    Case c;
+    c.name = "single_primitive";
+    const int mat = c.scene.addMaterial(
+        rt::makeLambert(glm::vec3(0.6f), "single"));
+    c.scene.addSphere(glm::vec3(0.0f), 1.0f, mat);
+    cases.push_back(std::move(c));
+  }
+  {
+    Case c;
+    c.name = "coincident_centroids";
+    const int mat = c.scene.addMaterial(
+        rt::makeLambert(glm::vec3(0.6f), "coincident"));
+    for (int i = 0; i < 32; ++i) {
+      c.scene.addSphere(glm::vec3(0.0f), 0.5f, mat);
+    }
+    cases.push_back(std::move(c));
+  }
+  {
+    Case c;
+    c.name = "elongated_triangles";
+    const int mat = c.scene.addMaterial(
+        rt::makeLambert(glm::vec3(0.6f), "elongated"));
+    for (int i = 0; i < 192; ++i) {
+      const float x = -20.0f + 0.21f * static_cast<float>(i);
+      const float y = 0.013f * static_cast<float>(i % 17);
+      const float z = 0.013f * static_cast<float>((i / 17) % 13);
+      c.scene.addTriangle(glm::vec3(x, y, z),
+                          glm::vec3(x + 8.0f, y + 0.001f, z),
+                          glm::vec3(x + 0.02f, y + 0.003f, z + 0.001f),
+                          mat);
+    }
+    cases.push_back(std::move(c));
+  }
+  {
+    // All primitives lie on a line: bounds.surfaceArea() == 0. SAH must
+    // fall back to the median splitter without dividing by zero.
+    Case c;
+    c.name = "collinear_degenerate";
+    const int mat = c.scene.addMaterial(
+        rt::makeLambert(glm::vec3(0.6f), "collinear"));
+    for (int i = 0; i < 64; ++i) {
+      const float x = 0.5f * static_cast<float>(i);
+      c.scene.addTriangle(glm::vec3(x, 0.0f, 0.0f),
+                          glm::vec3(x + 0.3f, 0.0f, 0.0f),
+                          glm::vec3(x + 0.6f, 0.0f, 0.0f), mat);
+    }
+    cases.push_back(std::move(c));
+  }
+
+  {
+    rt::TriangleMesh mesh;
+    std::string meshError;
+    if (rt::loadRtMesh(meshPath, mesh, meshError)) {
+      rt::SceneSetup setup = rt::makeHandArrayScene(mesh, 1);
+      Case c;
+      c.name = "hand1";
+      c.scene = std::move(setup.scene);
+      cases.push_back(std::move(c));
+    } else {
+      std::fprintf(stderr, "warning: cannot load hand mesh: %s\n",
+                   meshError.c_str());
+    }
+  }
+  {
+    rt::SceneSetup setup = rt::makeNightScene();
+    Case c;
+    c.name = "night";
+    c.scene = std::move(setup.scene);
+    cases.push_back(std::move(c));
+  }
+
+  std::vector<BvhCheckRow> rows;
+  rows.reserve(cases.size() * 2);
+  bool allValid = true;
+  for (Case &c : cases) {
+    for (rt::BvhSplitMode mode :
+         {rt::BvhSplitMode::Median, rt::BvhSplitMode::Sah}) {
+      c.scene.buildBvh(leafSize, mode);
+      BvhCheckRow row;
+      row.caseName = c.name;
+      row.strategy = bvhSplitModeName(mode);
+      row.primitives = static_cast<int>(c.scene.primitives.size());
+      row.nodes = static_cast<int>(c.scene.bvh.nodeCount());
+      row.leaves = c.scene.bvh.leafCount();
+      row.maxDepth = c.scene.bvh.maxTreeDepth();
+      row.averageLeafSize = c.scene.bvh.averageLeafSize();
+      row.maxLeafPrimitives = c.scene.bvh.info.maxLeafPrimitives;
+      row.leafSize = leafSize;
+      row.buildMs = c.scene.bvhBuildMs;
+      row.sahUsed = c.scene.bvh.info.sahUsed;
+      row.stackCapacity = c.scene.bvh.traversalStackCapacity();
+      std::string error;
+      row.valid = c.scene.bvh.validate(c.scene.primitives, &error);
+      row.error = error;
+      allValid = allValid && row.valid;
+      rows.push_back(row);
+    }
+  }
+
+  std::printf("case strategy primitives nodes leaves max_depth avg_leaf "
+              "max_leaf build_ms sah_used valid\n");
+  for (const BvhCheckRow &r : rows) {
+    std::printf("%-20s %-6s %10d %6d %6d %9d %8.2f %8d %9.3f %8d %5s\n",
+                r.caseName.c_str(), r.strategy.c_str(), r.primitives,
+                r.nodes, r.leaves, r.maxDepth, r.averageLeafSize,
+                r.maxLeafPrimitives, r.buildMs, r.sahUsed ? 1 : 0,
+                r.valid ? "yes" : "NO");
+    if (!r.valid) {
+      std::printf("  validation error: %s\n", r.error.c_str());
+    }
+  }
+
+  ensureParentDirectory(csvPath);
+  std::FILE *file = std::fopen(csvPath.c_str(), "wb");
+  if (!file) {
+    std::fprintf(stderr, "cannot write %s\n", csvPath.c_str());
+    return 5;
+  }
+  std::fprintf(file,
+               "case,strategy,primitives,nodes,leaves,max_depth,"
+               "avg_leaf_size,max_leaf_primitives,leaf_size,build_ms,"
+               "sah_used,valid,stack_capacity,error\n");
+  for (const BvhCheckRow &r : rows) {
+    std::fprintf(file, "%s,%s,%d,%d,%d,%d,%.4f,%d,%d,%.4f,%d,%d,%d,%s\n",
+                 r.caseName.c_str(), r.strategy.c_str(), r.primitives,
+                 r.nodes, r.leaves, r.maxDepth, r.averageLeafSize,
+                 r.maxLeafPrimitives, r.leafSize, r.buildMs,
+                 r.sahUsed ? 1 : 0, r.valid ? 1 : 0, r.stackCapacity,
+                 r.error.c_str());
+  }
+  std::fclose(file);
+  std::printf("wrote %s\n", csvPath.c_str());
+  return allValid ? 0 : 6;
+}
+
+// ---------------------------------------------------------------------------
+//  schedulebench：步骤 19 的线程/调度/阶段计时
+// ---------------------------------------------------------------------------
+int runScheduleBench(int argc, char **argv) {
+  const bool preview = getInt(argc, argv, "--preview", 0) != 0;
+  const int width = std::max(
+      1, getInt(argc, argv, "--width", preview ? 96 : 320));
+  const int height = std::max(
+      1, getInt(argc, argv, "--height", preview ? 54 : 180));
+  const rt::RenderSchedule schedule =
+      parseSchedule(getArg(argc, argv, "--schedule", "rows"));
+  const rt::BvhSplitMode splitMode =
+      parseBvhSplitMode(getArg(argc, argv, "--bvh-strategy", "median"));
+  const int threadsRequested = getInt(argc, argv, "--threads", 4);
+  const int passes = std::max(1, getInt(argc, argv, "--passes", 4));
+  const int areaSamples =
+      std::max(1, getInt(argc, argv, "--area-samples", preview ? 2 : 4));
+  const uint64_t seed = static_cast<uint64_t>(
+      std::strtoull(getArg(argc, argv, "--seed", "2026").c_str(), nullptr, 10));
+  const bool adaptive = getInt(argc, argv, "--adaptive", 0) != 0;
+  const bool denoise = getInt(argc, argv, "--denoise", preview ? 0 : 1) != 0;
+  const bool envOn = getInt(argc, argv, "--env", 1) != 0;
+  const std::string label = getArg(
+      argc, argv, "--label", preview ? "preview" : "static");
+  const std::string csvPath = getArg(
+      argc, argv, "--csv",
+      preview ? "../renders/extension/step19/schedule_preview.csv"
+              : "../renders/extension/step19/schedule_static.csv");
+
+  rt::SceneSetup setup = rt::makeNightScene(
+      1.5f, rt::NightBrassRoughness(), rt::nightLightingPreset("final"),
+      glm::vec3(0.0f));
+  rt::Scene &scene = setup.scene;
+  bool envLoaded = false;
+  if (envOn) {
+    std::string envError;
+    if (scene.environment.load("assets/studio_small_01_1k.hdr", envError)) {
+      scene.hasEnvironment = true;
+      envLoaded = true;
+    } else {
+      std::fprintf(stderr, "warning: cannot load environment: %s\n",
+                   envError.c_str());
+    }
+  }
+  scene.buildBvh(6, splitMode);
+  setup.camera.setViewport(width, height);
+
+  rt::RenderSettings settings;
+  settings.width = width;
+  settings.height = height;
+  settings.seed = seed;
+  settings.threads = threadsRequested;
+  settings.spp = 1;
+  settings.enableAreaLight = true;
+  settings.areaLightSamples = areaSamples;
+  settings.enablePointLights = true;
+  settings.enableEnvironment = envLoaded;
+  settings.envRotationDeg = 0.0f;
+  settings.enableMirror = true;
+  settings.enableGlass = true;
+  settings.enableShadows = true;
+  settings.maxDepth = 6;
+  settings.stratifyLight = true;
+  settings.progressiveJitter = true;
+  settings.shadowMode = rt::ShadowMode::Transmissive;
+  settings.schedule = schedule;
+  settings.exposure = setup.recommendedExposure;
+
+  rt::Progressive state;
+  rt::Film raw, display;
+  std::atomic<bool> cancel{false};
+  std::vector<rt::Progressive::PassTiming> timings;
+  timings.reserve(static_cast<size_t>(passes));
+  for (int pass = 0; pass < passes; ++pass) {
+    rt::RenderSettings passSettings = settings;
+    passSettings.sampleOffset = pass;
+    passSettings.spp = 1;
+    passSettings.centerPixel = preview && pass == 0;
+    state.step(scene, setup.camera, passSettings, adaptive && !preview, raw,
+               display, cancel, denoise && !preview, preview);
+    timings.push_back(state.lastTiming);
+  }
+
+  const rt::Progressive::PassTiming &first = timings.front();
+  auto steadyField = [&](double rt::Progressive::PassTiming::*member) {
+    std::vector<double> values;
+    for (size_t i = 1; i < timings.size(); ++i) {
+      values.push_back(timings[i].*member);
+    }
+    return values.empty() ? 0.0 : rt::median(values);
+  };
+  const int threadsActual = timings.back().threads;
+  const uint64_t rawHash = hashFilm(raw);
+  const uint64_t displayHash = hashFilm(display);
+  const double peakMb = peakWorkingSetMB();
+
+  ensureParentDirectory(csvPath);
+  std::FILE *file = std::fopen(csvPath.c_str(), "wb");
+  if (!file) {
+    std::fprintf(stderr, "cannot write %s\n", csvPath.c_str());
+    return 5;
+  }
+  std::fprintf(
+      file,
+      "label,scene,role,width,height,schedule,bvh_strategy,passes,seed,"
+      "threads_requested,threads_actual,area_samples,adaptive,denoise,env,"
+      "first_total_ms,first_setup_ms,first_render_ms,first_startup_ms,"
+      "first_trace_ms,first_accumulate_ms,first_denoise_ms,"
+      "steady_total_ms,steady_setup_ms,steady_render_ms,steady_startup_ms,"
+      "steady_trace_ms,steady_accumulate_ms,steady_denoise_ms,"
+      "peak_working_set_mb,raw_hash,display_hash\n");
+  std::fprintf(
+      file,
+      "%s,night,%s,%d,%d,%s,%s,%d,%llu,%d,%d,%d,%d,%d,%d,"
+      "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
+      "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
+      "%.3f,0x%016llx,0x%016llx\n",
+      label.c_str(), preview ? "preview" : "static", width, height,
+      scheduleName(schedule), bvhSplitModeName(splitMode), passes,
+      static_cast<unsigned long long>(seed), threadsRequested, threadsActual,
+      areaSamples, adaptive ? 1 : 0, (denoise && !preview) ? 1 : 0,
+      envLoaded ? 1 : 0, first.totalMs, first.setupMs, first.renderMs,
+      first.startupMs, first.traceMs, first.accumulateMs, first.denoiseMs,
+      steadyField(&rt::Progressive::PassTiming::totalMs),
+      steadyField(&rt::Progressive::PassTiming::setupMs),
+      steadyField(&rt::Progressive::PassTiming::renderMs),
+      steadyField(&rt::Progressive::PassTiming::startupMs),
+      steadyField(&rt::Progressive::PassTiming::traceMs),
+      steadyField(&rt::Progressive::PassTiming::accumulateMs),
+      steadyField(&rt::Progressive::PassTiming::denoiseMs), peakMb,
+      static_cast<unsigned long long>(rawHash),
+      static_cast<unsigned long long>(displayHash));
+  std::fclose(file);
+
+  std::printf(
+      "schedulebench: role=%s schedule=%s threads=%d(actual %d) "
+      "size=%dx%d passes=%d M=%d\n"
+      "first: total=%.3f ms setup=%.3f render=%.3f startup=%.3f "
+      "trace=%.3f accumulate=%.3f denoise=%.3f\n"
+      "steady: total=%.3f ms setup=%.3f render=%.3f startup=%.3f "
+      "trace=%.3f accumulate=%.3f denoise=%.3f\n"
+      "peak_working_set=%.2f MB raw_hash=0x%016llx display_hash=0x%016llx\n"
+      "wrote %s\n",
+      label.c_str(), scheduleName(schedule), threadsRequested, threadsActual,
+      width, height, passes, areaSamples, first.totalMs, first.setupMs,
+      first.renderMs, first.startupMs, first.traceMs, first.accumulateMs,
+      first.denoiseMs,
+      steadyField(&rt::Progressive::PassTiming::totalMs),
+      steadyField(&rt::Progressive::PassTiming::setupMs),
+      steadyField(&rt::Progressive::PassTiming::renderMs),
+      steadyField(&rt::Progressive::PassTiming::startupMs),
+      steadyField(&rt::Progressive::PassTiming::traceMs),
+      steadyField(&rt::Progressive::PassTiming::accumulateMs),
+      steadyField(&rt::Progressive::PassTiming::denoiseMs), peakMb,
+      static_cast<unsigned long long>(rawHash),
+      static_cast<unsigned long long>(displayHash), csvPath.c_str());
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +918,12 @@ int main(int argc, char **argv) {
   if (command == "bench") {
     return runBench(argc, argv);
   }
+  if (command == "bvhcheck") {
+    return runBvhCheck(argc, argv);
+  }
+  if (command == "schedulebench") {
+    return runScheduleBench(argc, argv);
+  }
   if (command == "envprobe") {
     return runEnvProbe(argc, argv);
   }
@@ -359,6 +959,8 @@ int main(int argc, char **argv) {
   settings.enableGlass = getInt(argc, argv, "--glass", 1) != 0;
   settings.shadowMode =
       parseShadowMode(getArg(argc, argv, "--shadow-mode", "transmissive"));
+  settings.schedule =
+      parseSchedule(getArg(argc, argv, "--schedule", "rows"));
   const std::string tintArg = getArg(argc, argv, "--glass-tint", "");
   const bool tintSpecified = !tintArg.empty();
   const rt::GlassTint tint = parseGlassTint(tintArg);
@@ -555,7 +1157,9 @@ int main(int argc, char **argv) {
   // BVH：必须在图元全部加入（以及 --reverse 重排）之后构建。
   const int bvhArg = getInt(argc, argv, "--bvh", 0);
   if (bvhArg != 0) {
-    setup.scene.buildBvh(getInt(argc, argv, "--leaf", 6));
+    setup.scene.buildBvh(
+        getInt(argc, argv, "--leaf", 6),
+        parseBvhSplitMode(getArg(argc, argv, "--bvh-strategy", "median")));
     settings.useBvh = true;
   }
 
@@ -605,7 +1209,8 @@ int main(int argc, char **argv) {
       "time=%.1f ms  camera_rays=%llu  shadow_rays=%llu\n"
       "reflect_rays=%llu  refract_rays=%llu\n"
       "primitive_tests=%llu  aabb_tests=%llu  hits=%llu\n"
-      "backend=%s  bvh_nodes=%zu  bvh_build_ms=%.2f\n",
+      "backend=%s  bvh_nodes=%zu  bvh_build_ms=%.2f  "
+      "bvh_strategy=%s  bvh_max_depth=%d  bvh_avg_leaf=%.2f  schedule=%s\n",
       setup.scene.name.c_str(), settings.width, settings.height, settings.spp,
       setup.scene.primitives.size(), stats.threads, stats.milliseconds,
       static_cast<unsigned long long>(stats.cameraRays),
@@ -616,7 +1221,10 @@ int main(int argc, char **argv) {
       static_cast<unsigned long long>(stats.trace.aabbTests),
       static_cast<unsigned long long>(stats.trace.hits),
       setup.scene.useBvh ? "bvh" : "brute-force",
-      setup.scene.bvh.nodeCount(), setup.scene.bvhBuildMs);
+      setup.scene.bvh.nodeCount(), setup.scene.bvhBuildMs,
+      bvhSplitModeName(setup.scene.bvhSplitMode),
+      setup.scene.bvh.maxTreeDepth(), setup.scene.bvh.averageLeafSize(),
+      scheduleName(settings.schedule));
 
   return 0;
 }

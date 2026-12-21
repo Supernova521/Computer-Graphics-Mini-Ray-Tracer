@@ -1,0 +1,5 @@
+﻿schedulebench: role=preview_rows_t1 schedule=rows threads=1(actual 1) size=96x54 passes=6 M=2
+first: total=170.700 ms setup=0.165 render=170.486 startup=1.304 trace=169.064 accumulate=0.050 denoise=0.000
+steady: total=154.148 ms setup=0.005 render=154.083 startup=0.273 trace=153.689 accumulate=0.043 denoise=0.000
+peak_working_set=35.55 MB raw_hash=0x421be7a889d8bbca display_hash=0x1f3428b949e76982
+wrote ..\renders\extension\step19\runs\preview_rows_t1.csv

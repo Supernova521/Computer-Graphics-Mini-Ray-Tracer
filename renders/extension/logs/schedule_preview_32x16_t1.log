@@ -1,0 +1,5 @@
+﻿schedulebench: role=preview_32x16_t1 schedule=32x16 threads=1(actual 1) size=96x54 passes=6 M=2
+first: total=143.985 ms setup=0.164 render=143.780 startup=1.762 trace=141.924 accumulate=0.041 denoise=0.000
+steady: total=136.745 ms setup=0.005 render=136.605 startup=0.198 trace=136.265 accumulate=0.042 denoise=0.000
+peak_working_set=35.53 MB raw_hash=0x421be7a889d8bbca display_hash=0x1f3428b949e76982
+wrote ..\renders\extension\step19\runs\preview_32x16_t1.csv

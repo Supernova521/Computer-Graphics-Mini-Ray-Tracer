@@ -1,0 +1,14 @@
+﻿case strategy primitives nodes leaves max_depth avg_leaf max_leaf build_ms sah_used valid
+single_primitive     median          1      1      1         0     1.00        1     0.003        0   yes
+single_primitive     sah             1      1      1         0     1.00        1     0.000        0   yes
+coincident_centroids median         32      1      1         0    32.00       32     0.003        0   yes
+coincident_centroids sah            32      1      1         0    32.00       32     0.000        0   yes
+elongated_triangles  median        192     63     32         5     6.00        6     0.014        0   yes
+elongated_triangles  sah           192     89     45         6     4.27        6     0.085        1   yes
+collinear_degenerate median         64     31     16         4     4.00        4     0.006        0   yes
+collinear_degenerate sah            64     31     16         4     4.00        4     0.003        0   yes
+hand1                median      17448   8191   4096        12     4.26        5     3.966        0   yes
+hand1                sah         17448   8099   4050        17     4.31        8    16.636        1   yes
+night                median      39899  16383   8192        13     4.87        5     8.111        0   yes
+night                sah         39899  17953   8977        19     4.44        7    24.297        1   yes
+wrote ..\renders\extension\step18\bvh_tree_stats.csv

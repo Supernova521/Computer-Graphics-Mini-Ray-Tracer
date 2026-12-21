@@ -1,0 +1,12 @@
+﻿OpenGL: 3.3.0 NVIDIA 617.42
+environment loaded: 1024x512 intensity=0.75
+scene primitives: 39899, BVH nodes: 16383 (20.56 ms)
+reset-smoke: screen=496x279 target_spp=4
+reset-smoke: calling Reset camera while pass is pending
+pass[async] n=1 total=547.02 ms startup=14.52 trace=514.59 accumulate=5.67 denoise=17.84 upload=14.63 threads=30 size=496x279
+pass[async] n=2 total=381.30 ms startup=10.37 trace=361.43 accumulate=2.59 denoise=15.48 upload=10.93 threads=30 size=496x279
+pass[async] n=3 total=354.60 ms startup=6.16 trace=334.91 accumulate=2.67 denoise=15.59 upload=10.92 threads=30 size=496x279
+pass[async] n=4 total=577.54 ms startup=6.81 trace=424.86 accumulate=2.59 denoise=148.52 upload=16.33 threads=30 size=496x279
+viewer_summary: samples=4 target=4 size=496x279 stale_results_dropped=1
+saved ..\renders\extension\step19\viewer_reset.ppm (1400x820)
+saved ..\renders\extension\step19\viewer_reset.png (1400x820)

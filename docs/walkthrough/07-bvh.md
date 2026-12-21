@@ -2,6 +2,8 @@
 
 单只手有 17,448 个三角形。暴力后端为一条主射线扫描全部图元，BVH 先检查射线是否穿过一组图元共同的包围盒。射线若与盒子不相交，盒内形状也不会命中。两种后端返回同一种 `Hit`，因此可以固定相机、材质和采样位置，逐射线、逐像素比较结果。[暴力图](../../renders/step7_hand_brute.png) · [BVH 图](../../renders/step7_hand_bvh.png) · [本机射线基准](../../renders/bench_bvh.csv)
 
+> 步骤 17–20 在此基础上升级为可选中位数/16 桶 SAH、近端优先遮挡遍历、分块调度和三后端对照实验；实现与验收见 [步骤 17–20 记录](../progress/08-steps-17-20.md) 与 [bvh_report.md](../../renders/extension/bvh_report.md)。
+
 ## AABB 如何求交
 
 AABB 是轴对齐包围盒，只需保存三轴的最小值与最大值。[默认构造（core.h L218）](../../raytracer/include/rt/core.h#L218) 用 `min=+∞, max=−∞` 表示空盒。[已知边界的构造（core.h L219）](../../raytracer/include/rt/core.h#L219) 直接保存两角。[valid（core.h L222）](../../raytracer/include/rt/core.h#L222) 判断各轴是否满足 `min≤max`。[expand(point)（core.h L227）](../../raytracer/include/rt/core.h#L227) 逐轴把最小值往小更新、最大值往大更新。[expand(box)（core.h L233）](../../raytracer/include/rt/core.h#L233) 用同样方式合并另一有效盒。[extent（core.h L242）](../../raytracer/include/rt/core.h#L242) 返回跨度；[center（core.h L252）](../../raytracer/include/rt/core.h#L252) 算中心。[surfaceArea（core.h L246）](../../raytracer/include/rt/core.h#L246) 用跨度 $x,y,z$ 算 $2(xy+yz+zx)$，可用来估计盒子的表面积，当前建树只依赖跨度。

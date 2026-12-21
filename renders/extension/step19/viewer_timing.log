@@ -1,0 +1,9 @@
+﻿OpenGL: 3.3.0 NVIDIA 617.42
+environment loaded: 1024x512 intensity=0.75
+scene primitives: 39899, BVH nodes: 16383 (7.22 ms)
+pass[sync] n=1 total=1449.81 ms startup=6.71 trace=1400.29 accumulate=12.15 denoise=22.61 upload=37.23 threads=32 size=992x558
+pass[sync] n=2 total=1920.47 ms startup=7.44 trace=1757.12 accumulate=44.83 denoise=116.16 upload=108.52 threads=32 size=992x558
+pass[sync] n=3 total=2619.59 ms startup=28.61 trace=2560.76 accumulate=11.01 denoise=44.49 upload=89.05 threads=32 size=992x558
+viewer_summary: samples=3 target=12 size=992x558 stale_results_dropped=0
+saved ..\renders\extension\step19\viewer_timing.ppm (1400x820)
+saved ..\renders\extension\step19\viewer_timing.png (1400x820)

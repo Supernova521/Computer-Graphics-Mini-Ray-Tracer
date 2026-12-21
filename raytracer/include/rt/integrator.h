@@ -67,6 +67,19 @@ enum class ShadowMode : int {
 };
 
 // ---------------------------------------------------------------------------
+//  任务调度方式（步骤 19）
+// ---------------------------------------------------------------------------
+//  Rows       —— 每个任务处理一整行；
+//  Tiles16x16 —— 16×16 像素块；
+//  Tiles32x16 —— 32×16 像素块。
+//  三种方式只改变任务领取顺序，不改变像素/样本编号与结果。
+enum class RenderSchedule : int {
+  Rows = 0,
+  Tiles16x16 = 1,
+  Tiles32x16 = 2,
+};
+
+// ---------------------------------------------------------------------------
 //  渲染设置
 // ---------------------------------------------------------------------------
 struct RenderSettings {
@@ -96,6 +109,7 @@ struct RenderSettings {
   bool centerPixel = false;
   bool progressiveJitter = false;
   ShadowMode shadowMode = ShadowMode::Transmissive;
+  RenderSchedule schedule = RenderSchedule::Rows;
 };
 
 // ---------------------------------------------------------------------------
@@ -103,6 +117,11 @@ struct RenderSettings {
 // ---------------------------------------------------------------------------
 struct RenderStats {
   double milliseconds = 0.0;
+  // 步骤 19 的粗粒度分段：startupMs 为从调用开始到最后一个工作线程进入
+  // 的时间；traceMs 为最早进入的工作线程到最后退出的并行工作窗口。
+  // 细化到累积/降噪/上传的阶段计时见 Progressive::PassTiming 与展台。
+  double startupMs = 0.0;
+  double traceMs = 0.0;
   TraceStats trace;
   uint64_t cameraRays = 0;
   int threads = 1;
@@ -676,11 +695,30 @@ inline void renderImageRows(const Scene &scene, const Camera &camera,
                             int yBegin, int yEnd, RenderStats &statsOut,
                             const std::atomic<bool> *cancel = nullptr,
                             const unsigned char *active = nullptr, Hit *hits = nullptr) {
-  const auto startTime = std::chrono::high_resolution_clock::now();
+  using Clock = std::chrono::steady_clock;
+  const auto startTime = Clock::now();
 
   yBegin = std::max(0, yBegin);
   yEnd = std::min(settings.height, std::max(yBegin, yEnd));
   const int rows = yEnd - yBegin;
+
+  // 步骤 19：把一次调用拆成动态领取的任务。Rows 等价于整行一个任务；
+  // 16x16 / 32x16 为像素块。任务只决定执行顺序，不改变 RNG 或像素值。
+  int tileWidth = settings.width;
+  int tileHeight = 1;
+  if (settings.schedule == RenderSchedule::Tiles16x16) {
+    tileWidth = 16;
+    tileHeight = 16;
+  } else if (settings.schedule == RenderSchedule::Tiles32x16) {
+    tileWidth = 32;
+    tileHeight = 16;
+  }
+  tileWidth = std::max(1, std::min(tileWidth, settings.width));
+  tileHeight = std::max(1, std::min(tileHeight, std::max(1, rows)));
+  const int tilesX = (settings.width + tileWidth - 1) / tileWidth;
+  const int tilesY =
+      rows > 0 ? (rows + tileHeight - 1) / tileHeight : 0;
+  const int taskCount = tilesX * tilesY;
 
   int threadCount = settings.threads;
   if (threadCount <= 0) {
@@ -689,24 +727,47 @@ inline void renderImageRows(const Scene &scene, const Camera &camera,
       threadCount = 1;
     }
   }
-  // 行数少于线程数时没有意义，裁剪一下。
-  threadCount = std::min(threadCount, std::max(1, rows));
+  // 任务数少于线程数时没有意义，裁剪一下。
+  threadCount = std::min(threadCount, std::max(1, taskCount));
   threadCount = std::max(threadCount, 1);
 
   std::vector<TraceStats> threadStats(static_cast<size_t>(threadCount));
   std::vector<std::thread> workers;
   workers.reserve(static_cast<size_t>(threadCount));
+  std::vector<Clock::time_point> workerStart(
+      static_cast<size_t>(threadCount));
+  std::vector<Clock::time_point> workerEnd(static_cast<size_t>(threadCount));
 
-  // 各行活跃像素数差异大，动态领取整行。
-  std::atomic<int> nextRow{yBegin};
+  // 各任务活跃像素数差异大，动态领取下一个任务。
+  std::atomic<int> nextTask{0};
 
-  for (int t = 0; t < threadCount && rows > 0; ++t) {
+  for (int t = 0; t < threadCount && taskCount > 0; ++t) {
     workers.emplace_back([&, t]() {
+      workerStart[static_cast<size_t>(t)] = Clock::now();
+      // 无论正常结束还是取消提前退出，都记录该线程的结束时间。
+      struct EndStamp {
+        Clock::time_point &target;
+        ~EndStamp() { target = Clock::now(); }
+      } endStamp{workerEnd[static_cast<size_t>(t)]};
       TraceStats &localStats = threadStats[static_cast<size_t>(t)];
 
-      for (int y = nextRow++; y < yEnd; y = nextRow++) {
-        for (int x = 0; x < settings.width; ++x) {
-          if (cancel && (x % 4 == 0) && cancel->load(std::memory_order_relaxed)) return;
+      for (int task = nextTask++; task < taskCount; task = nextTask++) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+          return;
+        }
+        const int tx = task % tilesX;
+        const int ty = task / tilesX;
+        const int x0 = tx * tileWidth;
+        const int x1 = std::min(settings.width, x0 + tileWidth);
+        const int y0 = yBegin + ty * tileHeight;
+        const int y1 = std::min(yEnd, y0 + tileHeight);
+
+        for (int y = y0; y < y1; ++y) {
+          for (int x = x0; x < x1; ++x) {
+            if (cancel && ((x & 15) == 0) &&
+                cancel->load(std::memory_order_relaxed)) {
+              return;
+            }
           const uint64_t pixelIndex =
               static_cast<uint64_t>(y) * settings.width + x;
           if (active && !active[pixelIndex]) continue;
@@ -763,6 +824,7 @@ inline void renderImageRows(const Scene &scene, const Camera &camera,
           film.at(x, y) = sum / static_cast<float>(std::max(1, settings.spp));
         }
       }
+      }
     });
   }
 
@@ -778,7 +840,26 @@ inline void renderImageRows(const Scene &scene, const Camera &camera,
   statsOut.cameraRays = statsOut.trace.primaryRays;
   statsOut.threads = threadCount;
 
-  const auto endTime = std::chrono::high_resolution_clock::now();
+  // 启动：调用开始到最后一个工作线程进入；并行工作窗口：最早进入的线程
+  // 到最后退出的线程。总耗时仍由 endTime - startTime 给出。
+  statsOut.startupMs = 0.0;
+  statsOut.traceMs = 0.0;
+  if (!workerStart.empty()) {
+    Clock::time_point minStart = workerStart[0];
+    Clock::time_point maxStart = workerStart[0];
+    Clock::time_point maxEnd = workerEnd[0];
+    for (size_t i = 1; i < workerStart.size(); ++i) {
+      minStart = std::min(minStart, workerStart[i]);
+      maxStart = std::max(maxStart, workerStart[i]);
+      maxEnd = std::max(maxEnd, workerEnd[i]);
+    }
+    statsOut.startupMs =
+        std::chrono::duration<double, std::milli>(maxStart - startTime).count();
+    statsOut.traceMs =
+        std::chrono::duration<double, std::milli>(maxEnd - minStart).count();
+  }
+
+  const auto endTime = Clock::now();
   statsOut.milliseconds =
       std::chrono::duration<double, std::milli>(endTime - startTime).count();
 }

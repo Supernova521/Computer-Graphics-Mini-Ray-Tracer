@@ -1,0 +1,16 @@
+﻿compare benchmark: hands=3 night=1 rays=4096 frame_reps=5 viewport=160x90 threads=4 spp=1 leaf=6
+frame settings: area light off, HDR off, binary shadows, main point light for night
+compare hand1 primitives=17448 brute=1402.27ms median=2.16ms sah=2.31ms ray_mismatch=0/0 frame_diff_pixels=0/0
+compare hand4 primitives=69792 brute=5612.94ms median=2.58ms sah=1.93ms ray_mismatch=0/0 frame_diff_pixels=0/0
+compare hand16 primitives=279168 brute=28354.16ms median=2.10ms sah=2.16ms ray_mismatch=0/0 frame_diff_pixels=0/0
+compare night primitives=39899 brute=8668.60ms median=93.53ms sah=9.35ms ray_mismatch=0/0 frame_diff_pixels=0/0
+
+group primitives brute_ms median_ms sah_ms median_x sah_x ray_mismatches(m/s/s-m) frame_diff_pixels(m/s/s-m)
+hand1       17448  1402.271     2.158     2.308   649.80x  607.57x 0/0/0 0/0/0
+hand4       69792  5612.942     2.577     1.927  2178.09x 2912.94x 0/0/0 0/0/0
+hand16     279168 28354.157     2.099     2.163 13510.99x 13111.14x 0/0/0 0/0/0
+night       39899  8668.601    93.530     9.350    92.68x  927.16x 0/0/0 0/0/0
+wrote ..\renders\extension\step20\bvh_compare.csv
+wrote ..\renders\extension\step20\bvh_compare_raw.csv
+wrote ..\renders\extension\step20\bvh_rays.csv
+wrote ..\renders\extension\step20\images

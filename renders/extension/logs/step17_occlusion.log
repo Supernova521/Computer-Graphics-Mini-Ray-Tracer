@@ -1,0 +1,10 @@
+﻿occlusion benchmark: rays/group=512 reps=5 closest_rays=1024 bvh=median leaf=6
+
+surface rays brute_ms fixed_ms near_ms brute_prim/ray fixed_aabb/ray fixed_prim/ray near_aabb/ray near_prim/ray mismatches(fixed/near/fixed-near)
+table   512  190.956    1.099    1.081       39588.94         138.64          35.66        138.64         35.66 0/0/0
+base    512   77.938    1.284    1.149       16758.39         145.31          32.25        143.76         30.81 0/0/0
+wall    512  132.854    1.232    1.073       26650.46         129.79          33.56        125.41         34.15 0/0/0
+closestHit: rays=1024 brute=364.929 ms bvh=3.291 ms speedup=110.88x mismatches=0
+wrote ..\renders\extension\step17\occlusion_summary.csv
+wrote ..\renders\extension\step17\occlusion_rays.csv
+wrote ..\renders\extension\step17\closest_queries.csv

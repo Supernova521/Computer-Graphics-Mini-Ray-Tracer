@@ -78,10 +78,11 @@ try {
     Build-Target `
         -Description "offline raytracer (CLI)" `
         -Source @("src\main.cpp", "src\stb_image_impl.cpp") `
-        -Output "build\night_rt.exe"
+        -Output "build\night_rt.exe" `
+        -Extra @("-lpsapi")
 
     Build-Target `
-        -Description "unit tests (steps 1-16)" `
+        -Description "unit tests (steps 1-20)" `
         -Source @("tests\rt_selftest.cpp") `
         -Output "build\rt_selftest.exe"
 

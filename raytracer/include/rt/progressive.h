@@ -15,10 +15,27 @@ struct Progressive {
       return count < 2 ? 0.f : std::max(0.f, m2 / (count * (count - 1)));
     }
   };
+  // 步骤 19：一轮 Progressive::step 的分段时间。setup 包含首次分配或
+  // 复用缓冲区的清零；render 为 renderImageRows 调用；startup/trace 来自
+  // RenderStats；accumulate 是 sum/compressed/自适应统计循环；denoise
+  // 是 À-Trous 滤波。total 覆盖整个 step。
+  struct PassTiming {
+    double setupMs = 0.0;
+    double renderMs = 0.0;
+    double startupMs = 0.0;
+    double traceMs = 0.0;
+    double accumulateMs = 0.0;
+    double denoiseMs = 0.0;
+    double totalMs = 0.0;
+    int threads = 1;
+  };
+
   Film sum, compressed;
   std::vector<Pixel> pixels;
   std::vector<Hit> hits;
   std::vector<unsigned char> active;
+  Film denoiseScratch;  // 复用 À-Trous 的中间缓冲
+  PassTiming lastTiming;
   int rounds = 0;
   uint64_t samples = 0;
   TraceStats trace;
@@ -31,6 +48,10 @@ struct Progressive {
   bool step(const Scene &scene, const Camera &camera, RenderSettings settings,
             bool adaptive, Film &raw, Film &display, const std::atomic<bool> &cancel,
             bool filter = true, bool preview = false) {
+    using Clock = std::chrono::steady_clock;
+    const auto allStart = Clock::now();
+    lastTiming = PassTiming();
+
     const int w = settings.width, h = settings.height;
     const size_t size = size_t(w) * h;
     if (!rounds) {
@@ -43,13 +64,18 @@ struct Progressive {
     settings.sampleOffset = rounds;
     settings.spp = 1;
     raw.resize(w,h);
+    display.resize(w,h);
+    const auto setupEnd = Clock::now();
+
     RenderStats stats;
     renderImageRows(scene, camera, settings, raw, 0, h, stats, &cancel,
                     active.data(), hits.empty() ? nullptr : hits.data());
     if (cancel.load()) return false;
+    const auto renderEnd = Clock::now();
     trace.merge(stats.trace);
     samples += stats.cameraRays;
-    display.resize(w,h);
+
+    const auto accumulateStart = Clock::now();
     for (size_t i = 0; i < size; ++i) {
       Pixel &p = pixels[i];
       if (!hits.empty() && !rounds && hits[i].hit) {
@@ -80,15 +106,44 @@ struct Progressive {
       raw.pixels[i] = sum.pixels[i] / float(p.count);
       display.pixels[i] = compressed.pixels[i] / float(p.count);
     }
+    const auto accumulateEnd = Clock::now();
     ++rounds;
-    if (filter && !preview) atrous(display, settings.threads, cancel);
+
+    double denoiseMs = 0.0;
+    if (filter && !preview) {
+      const auto denoiseStart = Clock::now();
+      atrous(display, settings.threads, cancel);
+      denoiseMs = std::chrono::duration<double, std::milli>(
+                      Clock::now() - denoiseStart)
+                      .count();
+    }
+
+    const auto allEnd = Clock::now();
+    lastTiming.setupMs =
+        std::chrono::duration<double, std::milli>(setupEnd - allStart).count();
+    lastTiming.renderMs =
+        std::chrono::duration<double, std::milli>(renderEnd - setupEnd).count();
+    lastTiming.startupMs = stats.startupMs;
+    lastTiming.traceMs = stats.traceMs;
+    lastTiming.accumulateMs =
+        std::chrono::duration<double, std::milli>(accumulateEnd -
+                                                   accumulateStart)
+            .count();
+    lastTiming.denoiseMs = denoiseMs;
+    lastTiming.totalMs =
+        std::chrono::duration<double, std::milli>(allEnd - allStart).count();
+    lastTiming.threads = stats.threads;
     return !cancel.load();
   }
 
   // Two separations of a 5x5 B-spline kernel, with immutable input per level.
-  void atrous(Film &film, int threads, const std::atomic<bool> &cancel) const {
+  // denoiseScratch 在尺寸不变时复用，避免每轮/每层重新分配两张图。
+  void atrous(Film &film, int threads, const std::atomic<bool> &cancel) {
     const int w = film.width, h = film.height;
-    Film out(w,h);
+    if (denoiseScratch.width != w || denoiseScratch.height != h) {
+      denoiseScratch.resize(w, h);
+    }
+    Film &out = denoiseScratch;
     constexpr float k[] = {1,4,6,4,1};
     for (int stride : {1,2}) {
       std::atomic<int> row{0};

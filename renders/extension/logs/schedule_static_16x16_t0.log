@@ -1,0 +1,5 @@
+﻿schedulebench: role=static_16x16_t0 schedule=16x16 threads=0(actual 32) size=320x180 passes=6 M=4
+first: total=554.288 ms setup=2.804 render=500.679 startup=16.609 trace=489.513 accumulate=6.255 denoise=44.549
+steady: total=279.314 ms setup=0.158 render=247.068 startup=5.643 trace=246.372 accumulate=2.324 denoise=30.499
+peak_working_set=41.05 MB raw_hash=0x2d6dcf9da471cdfd display_hash=0x8d27494e8e776a5f
+wrote ..\renders\extension\step19\runs\static_16x16_t0.csv

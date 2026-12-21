@@ -1,0 +1,2 @@
+rays,reps,brute_ms,bvh_ms,speedup,mismatches,brute_prim_per_ray,bvh_prim_per_ray,bvh_aabb_per_ray
+1024,5,364.9291,3.2913,110.8769,0,39899.0000,49.8926,180.5566

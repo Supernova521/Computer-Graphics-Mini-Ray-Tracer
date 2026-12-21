@@ -22,6 +22,7 @@
 #include "rt/geometry.h"
 #include "rt/integrator.h"
 #include "rt/night_scene.h"
+#include "rt/progressive.h"
 #include "rt/sampling.h"
 #include "rt/scene.h"
 #include "rt/scenes.h"
@@ -1282,10 +1283,325 @@ void testNightLighting() {
   }
 }
 
+// ---------------------------------------------------------------------------
+//  16. 步骤 17–20：阴影遍历顺序、SAH 与三后端一致性
+// ---------------------------------------------------------------------------
+void testBvhExtensions() {
+  using rt::Bvh;
+  using rt::BvhSplitMode;
+  using rt::Scene;
+
+  auto checkTree = [](Scene &scene, int leafSize, bool expectSahUsed,
+                      const char *label) {
+    Bvh median;
+    Bvh sah;
+    median.build(scene.primitives, leafSize, BvhSplitMode::Median);
+    sah.build(scene.primitives, leafSize, BvhSplitMode::Sah);
+    CHECK(median.validate(scene.primitives));
+    std::string error;
+    const bool valid = sah.validate(scene.primitives, &error);
+    CHECK(valid);
+    if (!valid) {
+      std::printf("  SAH validation failed (%s): %s\n", label, error.c_str());
+    }
+    CHECK(sah.info.splitMode == BvhSplitMode::Sah);
+    CHECK(sah.info.sahUsed == expectSahUsed);
+    CHECK(sah.maxTreeDepth() < sah.traversalStackCapacity());
+    return std::make_pair(std::move(median), std::move(sah));
+  };
+
+  // Single primitive.
+  {
+    Scene scene;
+    const int mat = scene.addMaterial(rt::makeLambert(glm::vec3(0.6f)));
+    scene.addSphere(glm::vec3(0.0f), 1.0f, mat);
+    auto trees = checkTree(scene, 4, false, "single");
+    CHECK(trees.first.nodeCount() == 1);
+    CHECK(trees.second.nodeCount() == 1);
+  }
+  // Coincident centroids: no legal centroid split, direct leaf allowed.
+  {
+    Scene scene;
+    const int mat = scene.addMaterial(rt::makeLambert(glm::vec3(0.6f)));
+    for (int i = 0; i < 24; ++i) {
+      scene.addSphere(glm::vec3(0.0f), 0.5f, mat);
+    }
+    auto trees = checkTree(scene, 4, false, "coincident");
+    CHECK(trees.first.nodeCount() == 1);
+    CHECK(trees.second.nodeCount() == 1);
+    CHECK(trees.first.info.maxLeafPrimitives == 24);
+    CHECK(trees.second.info.maxLeafPrimitives == 24);
+  }
+  // Elongated triangles: SAH must actually split and use multiple axes.
+  {
+    Scene scene;
+    const int mat = scene.addMaterial(rt::makeLambert(glm::vec3(0.6f)));
+    for (int i = 0; i < 192; ++i) {
+      const float x = -20.0f + 0.21f * static_cast<float>(i);
+      const float y = 0.013f * static_cast<float>(i % 17);
+      const float z = 0.013f * static_cast<float>((i / 17) % 13);
+      scene.addTriangle(glm::vec3(x, y, z),
+                        glm::vec3(x + 8.0f, y + 0.001f, z),
+                        glm::vec3(x + 0.02f, y + 0.003f, z + 0.001f), mat);
+    }
+    auto trees = checkTree(scene, 4, true, "elongated");
+    CHECK(trees.first.nodeCount() > 1);
+    CHECK(trees.second.nodeCount() > 1);
+    CHECK(trees.second.info.maxLeafPrimitives <= 4 * 4);
+  }
+  // All primitives lie on a line: parent surface area is zero, so SAH must
+  // fall back to the median splitter without dividing by zero.
+  {
+    Scene scene;
+    const int mat = scene.addMaterial(rt::makeLambert(glm::vec3(0.6f)));
+    for (int i = 0; i < 64; ++i) {
+      const float x = 0.5f * static_cast<float>(i);
+      scene.addTriangle(glm::vec3(x, 0.0f, 0.0f),
+                        glm::vec3(x + 0.3f, 0.0f, 0.0f),
+                        glm::vec3(x + 0.6f, 0.0f, 0.0f), mat);
+    }
+    auto trees = checkTree(scene, 4, false, "collinear");
+    CHECK(trees.first.nodeCount() > 1);
+    CHECK(trees.second.nodeCount() > 1);
+  }
+
+  // A 3D grid of spheres: compare brute, median and SAH closestHit, and
+  // fixed-order vs near-first occlusion. These are the three backends used
+  // by Step 20; the per-ray values must agree.
+  Scene scene;
+  const int sphereMat =
+      scene.addMaterial(rt::makeLambert(glm::vec3(0.7f, 0.5f, 0.3f)));
+  for (int ix = 0; ix < 4; ++ix) {
+    for (int iy = 0; iy < 4; ++iy) {
+      for (int iz = 0; iz < 4; ++iz) {
+        scene.addSphere(
+            glm::vec3(-1.35f + 0.90f * static_cast<float>(ix),
+                      0.4f + 0.80f * static_cast<float>(iy),
+                      -1.35f + 0.90f * static_cast<float>(iz)),
+            0.33f, sphereMat);
+      }
+    }
+  }
+  Bvh medianTree;
+  Bvh sahTree;
+  medianTree.build(scene.primitives, 4, BvhSplitMode::Median);
+  sahTree.build(scene.primitives, 4, BvhSplitMode::Sah);
+  CHECK(medianTree.validate(scene.primitives));
+  CHECK(sahTree.validate(scene.primitives));
+
+  struct HitRec {
+    bool hit = false;
+    float t = rt::kInfinity;
+    int material = -1;
+    int primitive = -1;
+  };
+  auto castAll = [&](bool useBvh, const Bvh *tree,
+                     const std::vector<rt::Ray> &rays) {
+    scene.useBvh = useBvh;
+    if (tree) {
+      scene.bvh = *tree;
+    }
+    std::vector<HitRec> out;
+    out.reserve(rays.size());
+    for (const rt::Ray &ray : rays) {
+      HitRec rec;
+      rt::Hit hit;
+      if (scene.closestHit(ray, hit, nullptr)) {
+        rec.hit = true;
+        rec.t = hit.t;
+        rec.material = hit.material;
+        rec.primitive = hit.primitive;
+      }
+      out.push_back(rec);
+    }
+    return out;
+  };
+  auto sameHit = [](const HitRec &a, const HitRec &b) {
+    if (a.hit != b.hit) return false;
+    if (!a.hit) return true;
+    return a.material == b.material && a.primitive == b.primitive &&
+           std::fabs(a.t - b.t) <= 1e-5f;
+  };
+
+  rt::Rng rng(2026, 0xB5297A4DULL);
+  std::vector<rt::Ray> cameraRays;
+  for (int i = 0; i < 192; ++i) {
+    const glm::vec3 origin(
+        (rng.nextFloat() * 2.0f - 1.0f) * 2.5f,
+        1.5f + (rng.nextFloat() * 2.0f - 1.0f) * 1.6f,
+        4.5f + rng.nextFloat() * 0.5f);
+    const glm::vec3 target(
+        (rng.nextFloat() * 2.0f - 1.0f) * 1.6f,
+        1.5f + (rng.nextFloat() * 2.0f - 1.0f) * 1.2f,
+        (rng.nextFloat() * 2.0f - 1.0f) * 1.6f);
+    cameraRays.emplace_back(origin, rt::safeNormalize(target - origin),
+                            1e-4f, 100.0f);
+  }
+  const std::vector<HitRec> bruteHits = castAll(false, nullptr, cameraRays);
+  const std::vector<HitRec> medianHits =
+      castAll(true, &medianTree, cameraRays);
+  const std::vector<HitRec> sahHits = castAll(true, &sahTree, cameraRays);
+  int medianHitMismatch = 0;
+  int sahHitMismatch = 0;
+  int sahMedianHitMismatch = 0;
+  for (size_t i = 0; i < cameraRays.size(); ++i) {
+    if (!sameHit(bruteHits[i], medianHits[i])) ++medianHitMismatch;
+    if (!sameHit(bruteHits[i], sahHits[i])) ++sahHitMismatch;
+    if (!sameHit(medianHits[i], sahHits[i])) ++sahMedianHitMismatch;
+  }
+  CHECK(medianHitMismatch == 0);
+  CHECK(sahHitMismatch == 0);
+  CHECK(sahMedianHitMismatch == 0);
+
+  // Fixed order vs near-first ordering on the same median tree.
+  std::vector<rt::Ray> shadowRays;
+  for (int i = 0; i < 256; ++i) {
+    const glm::vec3 origin(
+        (rng.nextFloat() * 2.0f - 1.0f) * 2.0f,
+        0.2f + rng.nextFloat() * 2.5f,
+        (rng.nextFloat() * 2.0f - 1.0f) * 2.0f);
+    const glm::vec3 target(
+        (rng.nextFloat() * 2.0f - 1.0f) * 2.5f,
+        5.0f + rng.nextFloat() * 2.0f,
+        2.0f + (rng.nextFloat() * 2.0f - 1.0f) * 2.0f);
+    const glm::vec3 delta = target - origin;
+    const float distance = glm::length(delta);
+    shadowRays.emplace_back(origin, delta / distance, 1e-4f,
+                            distance - 1e-4f);
+  }
+  scene.useBvh = false;
+  std::vector<unsigned char> bruteOccluded(shadowRays.size(), 0);
+  for (size_t i = 0; i < shadowRays.size(); ++i) {
+    bruteOccluded[i] =
+        scene.occluded(shadowRays[i], shadowRays[i].tMax, nullptr) ? 1 : 0;
+  }
+  scene.useBvh = true;
+  scene.bvh = medianTree;
+  std::vector<unsigned char> fixedOccluded(shadowRays.size(), 0);
+  std::vector<unsigned char> nearOccluded(shadowRays.size(), 0);
+  scene.bvhNearFirstOcclusion = false;
+  for (size_t i = 0; i < shadowRays.size(); ++i) {
+    fixedOccluded[i] =
+        scene.occluded(shadowRays[i], shadowRays[i].tMax, nullptr) ? 1 : 0;
+  }
+  scene.bvhNearFirstOcclusion = true;
+  for (size_t i = 0; i < shadowRays.size(); ++i) {
+    nearOccluded[i] =
+        scene.occluded(shadowRays[i], shadowRays[i].tMax, nullptr) ? 1 : 0;
+  }
+  int fixedMismatch = 0;
+  int nearMismatch = 0;
+  int fixedNearMismatch = 0;
+  int occludedCount = 0;
+  for (size_t i = 0; i < shadowRays.size(); ++i) {
+    if (fixedOccluded[i] != bruteOccluded[i]) ++fixedMismatch;
+    if (nearOccluded[i] != bruteOccluded[i]) ++nearMismatch;
+    if (fixedOccluded[i] != nearOccluded[i]) ++fixedNearMismatch;
+    if (bruteOccluded[i]) ++occludedCount;
+  }
+  CHECK(fixedMismatch == 0);
+  CHECK(nearMismatch == 0);
+  CHECK(fixedNearMismatch == 0);
+  CHECK(occludedCount > 0);
+}
+
+// ---------------------------------------------------------------------------
+//  17. 步骤 19：行/分块调度与线程数不改变结果
+// ---------------------------------------------------------------------------
+void testScheduling() {
+  using rt::RenderSchedule;
+  rt::SceneSetup setup =
+      rt::makeTransmissionShadowScene(1.5f, true, glm::vec3(0.0f));
+  setup.scene.buildBvh(4, rt::BvhSplitMode::Median);
+  const int width = 96;
+  const int height = 54;
+  setup.camera.setViewport(width, height);
+
+  rt::RenderSettings base;
+  base.width = width;
+  base.height = height;
+  base.spp = 2;
+  base.threads = 1;
+  base.seed = 91;
+  base.enableShadows = true;
+  base.enableMirror = true;
+  base.enableGlass = true;
+  base.enablePointLights = true;
+  base.enableAreaLight = false;
+  base.enableEnvironment = false;
+  base.shadowMode = rt::ShadowMode::Transmissive;
+  base.maxDepth = 6;
+  base.schedule = RenderSchedule::Rows;
+
+  rt::Film reference;
+  rt::RenderStats referenceStats;
+  rt::renderImage(setup.scene, setup.camera, base, reference, referenceStats);
+  CHECK(referenceStats.cameraRays ==
+        static_cast<uint64_t>(width) * height * base.spp);
+
+  auto equalFilms = [](const rt::Film &a, const rt::Film &b) {
+    if (a.width != b.width || a.height != b.height ||
+        a.pixels.size() != b.pixels.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.pixels.size(); ++i) {
+      if (a.pixels[i].x != b.pixels[i].x ||
+          a.pixels[i].y != b.pixels[i].y ||
+          a.pixels[i].z != b.pixels[i].z) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const RenderSchedule schedules[] = {
+      RenderSchedule::Rows, RenderSchedule::Tiles16x16,
+      RenderSchedule::Tiles32x16};
+  const int threadCounts[] = {1, 4, 0};
+  int equalConfigs = 0;
+  for (RenderSchedule schedule : schedules) {
+    for (int threads : threadCounts) {
+      rt::RenderSettings settings = base;
+      settings.schedule = schedule;
+      settings.threads = threads;
+      rt::Film film;
+      rt::RenderStats stats;
+      rt::renderImage(setup.scene, setup.camera, settings, film, stats);
+      CHECK(equalFilms(reference, film));
+      CHECK(stats.cameraRays == referenceStats.cameraRays);
+      if (equalFilms(reference, film)) {
+        ++equalConfigs;
+      }
+    }
+  }
+  CHECK(equalConfigs == 9);
+
+  // Progressive reuse with the tiled schedule must equal a direct 2-spp
+  // render; all passes use deterministic pixel/sample streams.
+  rt::Progressive progressive;
+  rt::Film raw;
+  rt::Film display;
+  std::atomic<bool> cancel{false};
+  rt::RenderSettings progressiveSettings = base;
+  progressiveSettings.threads = 4;
+  progressiveSettings.schedule = RenderSchedule::Tiles16x16;
+  for (int pass = 0; pass < 2; ++pass) {
+    progressive.step(setup.scene, setup.camera, progressiveSettings, false,
+                     raw, display, cancel, false, false);
+  }
+  CHECK(equalFilms(reference, raw));
+  CHECK(progressive.samples ==
+        static_cast<uint64_t>(width) * height * base.spp);
+  CHECK(progressive.lastTiming.totalMs > 0.0);
+  CHECK(progressive.lastTiming.renderMs > 0.0);
+  CHECK(progressive.lastTiming.traceMs > 0.0);
+  CHECK(progressive.lastTiming.threads >= 1);
+}
+
 }  // namespace
 
 int main() {
-  std::printf("== rt_selftest (steps 1-16) ==\n");
+  std::printf("== rt_selftest (steps 1-20) ==\n");
   testCamera();
   testSphere();
   testTriangle();
@@ -1302,6 +1618,8 @@ int main() {
   testGlassAbsorption();
   testBrassAndGGX();
   testNightLighting();
+  testBvhExtensions();
+  testScheduling();
 
   std::printf("checks: %d, failures: %d\n", g_checks, g_failures);
   if (g_failures == 0) {

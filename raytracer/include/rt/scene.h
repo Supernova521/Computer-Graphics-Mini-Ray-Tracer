@@ -92,13 +92,18 @@ struct Scene {
   Bvh bvh;                  // 层次包围盒（buildBvh 后有效）
   bool useBvh = false;      // 查询后端开关；false 时走暴力遍历
   int bvhLeafSize = 6;      // 叶子图元数
+  BvhSplitMode bvhSplitMode = BvhSplitMode::Median;  // 步骤 18
   double bvhBuildMs = 0.0;  // 建树耗时（毫秒）
+  // 步骤 17：遮挡查询是否按入口距离优先访问近子树。false 为旧固定顺序。
+  bool bvhNearFirstOcclusion = true;
 
   // 构建 BVH。可在图元全部加入（以及 --reverse 等操作）之后调用。
-  void buildBvh(int leafSize = 6) {
+  void buildBvh(int leafSize = 6,
+                BvhSplitMode splitMode = BvhSplitMode::Median) {
     bvhLeafSize = std::max(1, leafSize);
+    bvhSplitMode = splitMode;
     const auto start = std::chrono::high_resolution_clock::now();
-    bvh.build(primitives, bvhLeafSize);
+    bvh.build(primitives, bvhLeafSize, splitMode);
     const auto end = std::chrono::high_resolution_clock::now();
     bvhBuildMs =
         std::chrono::duration<double, std::milli>(end - start).count();
@@ -261,7 +266,8 @@ struct Scene {
   bool occluded(const Ray &ray, float tMax,
                 TraceStats *stats = nullptr) const {
     if (useBvh && bvh.valid()) {
-      return bvh.occluded(primitives, ray, tMax, stats);
+      return bvh.occluded(primitives, ray, tMax, stats,
+                          bvhNearFirstOcclusion);
     }
 
     for (size_t i = 0; i < primitives.size(); ++i) {

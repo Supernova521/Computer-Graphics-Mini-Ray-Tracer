@@ -62,12 +62,28 @@ struct Options {
   bool smoke = false;         // 自动跑若干帧后退出（用于无显示器验证）
   bool asyncSmoke = false;    // smoke 模式下验证后台渲染路径
   bool dragSmoke = false;
+  bool resetSmoke = false;    // 在后台 pass 未完成时触发 Reset camera
+  bool timing = false;        // 打印每轮分段计时（步骤 19）
   bool hidden = false;        // 隐藏窗口
   int frames = 8;             // smoke 模式帧数
   std::string screenshot;     // 截图路径（同 stem 同时输出 PPM 和 PNG）
 };
 
 Options g_options;
+
+rt::RenderSchedule renderScheduleFromIndex(int index) {
+  if (index == 1) {
+    return rt::RenderSchedule::Tiles16x16;
+  }
+  if (index == 2) {
+    return rt::RenderSchedule::Tiles32x16;
+  }
+  return rt::RenderSchedule::Rows;
+}
+
+rt::BvhSplitMode bvhSplitModeFromIndex(int index) {
+  return index == 1 ? rt::BvhSplitMode::Sah : rt::BvhSplitMode::Median;
+}
 
 // 把命令行参数解析成 Options。
 Options parseOptions(int argc, char **argv) {
@@ -80,6 +96,10 @@ Options parseOptions(int argc, char **argv) {
     } else if (std::strcmp(argv[i], "--async-smoke") == 0) {
       o.smoke = true;
       o.asyncSmoke = true;
+    } else if (std::strcmp(argv[i], "--reset-smoke") == 0) {
+      o.smoke = o.asyncSmoke = o.resetSmoke = true;
+    } else if (std::strcmp(argv[i], "--timing") == 0) {
+      o.timing = true;
     } else if (std::strcmp(argv[i], "--hidden") == 0) {
       o.hidden = true;
     } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -221,6 +241,8 @@ class Viewer {
   int areaSamples_ = 4;
   float exposure_ = 1.15f;
   double lastPassMs_ = 0.0;
+  double lastUploadMs_ = 0.0;
+  rt::Progressive::PassTiming lastTiming_;
   bool viewDirty_ = false;
 
   struct BackgroundPass {
@@ -228,6 +250,7 @@ class Viewer {
     rt::Film display;
     double milliseconds = 0.0;
     uint64_t generation = 0;
+    rt::Progressive::PassTiming timing;
   };
   std::future<BackgroundPass> backgroundPass_;
   bool backgroundPassPending_ = false;
@@ -236,6 +259,7 @@ class Viewer {
   std::atomic<bool> cancel_{false};
   int previewUpdates_ = 0;
   uint64_t accumulationGeneration_ = 0;
+  long long staleResultsDropped_ = 0;
 
   // ---- 开关 / 参数 ----
   bool useMirror_ = true;
@@ -254,6 +278,11 @@ class Viewer {
   int lightPresetIndex_ = 0;
   bool useGlassShadow_ = true;
   int glassTintIndex_ = 0;
+
+  // ---- 加速结构与任务调度（步骤 18/19）----
+  int bvhStrategy_ = 0;      // 0 = median, 1 = SAH
+  int schedule_ = 0;         // 0 = rows, 1 = 16x16, 2 = 32x16
+  bool bvhNeedsRebuild_ = false;
 
   // ---- 交互 ----
   bool rotating_ = false;
@@ -286,6 +315,7 @@ class Viewer {
   void collectBackgroundPass(bool wait = false);
   void updateTexture();
   void saveScreenshot(const std::string &path);
+  void logPassTiming(const char *phase);
 
   void drawUI();
   void updateCameraDrag();
@@ -504,6 +534,11 @@ void Viewer::applySceneParameters() {
         .enabled = preset.backFillEnabled;
   }
 
+  settings_.schedule = renderScheduleFromIndex(schedule_);
+  if (bvhNeedsRebuild_) {
+    setup_.scene.buildBvh(6, bvhSplitModeFromIndex(bvhStrategy_));
+    bvhNeedsRebuild_ = false;
+  }
   setup_.scene.useBvh = useBvh_ && setup_.scene.bvh.valid();
   applyLightSize();
 }
@@ -525,7 +560,7 @@ void Viewer::applyLightSize() {
 
 void Viewer::buildBvh(bool enable) {
   if (enable) {
-    setup_.scene.buildBvh(6);
+    setup_.scene.buildBvh(6, bvhSplitModeFromIndex(bvhStrategy_));
     useBvh_ = true;
   } else {
     setup_.scene.useBvh = false;
@@ -570,10 +605,12 @@ void Viewer::renderOnePass() {
                   accum_, protectedAccum_, cancel_, true, previewMode_);
   const auto t1 = std::chrono::high_resolution_clock::now();
   lastPassMs_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  lastTiming_ = progress_->lastTiming;
 
   averageSpp_ = float(progress_->samples) / accum_.pixels.size();
   ++samples_;
   updateTexture();
+  logPassTiming("sync");
 }
 
 void Viewer::renderInteractiveFrame(double now) {
@@ -632,6 +669,7 @@ void Viewer::launchBackgroundPass() {
         result.milliseconds = std::chrono::duration<double, std::milli>(
                                  std::chrono::high_resolution_clock::now() - start)
                                  .count();
+        result.timing = state->lastTiming;
         return result;
       });
 }
@@ -650,6 +688,7 @@ void Viewer::collectBackgroundPass(bool wait) {
   if (cancel_.load() || previewPending_ != previewMode_ ||
       result.generation != accumulationGeneration_ ||
       result.film.width != accum_.width || result.film.height != accum_.height) {
+    ++staleResultsDropped_;
     return;
   }
 
@@ -659,13 +698,28 @@ void Viewer::collectBackgroundPass(bool wait) {
   ++samples_;
   if (previewPending_) ++previewUpdates_;
   lastPassMs_ = result.milliseconds;
+  lastTiming_ = result.timing;
   updateTexture();
+  logPassTiming("async");
+}
+
+void Viewer::logPassTiming(const char *phase) {
+  if (!g_options.timing) {
+    return;
+  }
+  std::printf("pass[%s] n=%d total=%.2f ms startup=%.2f trace=%.2f "
+              "accumulate=%.2f denoise=%.2f upload=%.2f threads=%d size=%dx%d\n",
+              phase, samples_, lastPassMs_, lastTiming_.startupMs,
+              lastTiming_.traceMs, lastTiming_.accumulateMs,
+              lastTiming_.denoiseMs, lastUploadMs_, lastTiming_.threads,
+              accum_.width, accum_.height);
 }
 
 void Viewer::updateTexture() {
   if (samples_ <= 0) {
     return;
   }
+  const auto uploadStart = std::chrono::steady_clock::now();
   const int w = accum_.width;
   const int h = accum_.height;
   rgba_.resize(static_cast<size_t>(w) * h * 4);
@@ -688,6 +742,9 @@ void Viewer::updateTexture() {
   glBindTexture(GL_TEXTURE_2D, texture_);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
                GL_UNSIGNED_BYTE, rgba_.data());
+  lastUploadMs_ = std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - uploadStart)
+                      .count();
 }
 
 void Viewer::saveScreenshot(const std::string &path) {
@@ -809,9 +866,9 @@ void Viewer::drawUI() {
     changed |= ImGui::Checkbox("Transmissive shadow", &useGlassShadow_);
 
     // 黄铜四部件分别调粗糙度（0.12 / 0.30 / 0.55 为已校准档位）。
-    changed |= ImGui::SliderFloat("Outer ring rough", &ringRoughness_, 0.05f,
+    changed |= ImGui::SliderFloat("Outer ring", &ringRoughness_, 0.05f,
                                   0.80f, "%.2f");
-    changed |= ImGui::SliderFloat("Inner ring rough", &innerRingRoughness_,
+    changed |= ImGui::SliderFloat("Inner ring", &innerRingRoughness_,
                                   0.05f, 0.80f, "%.2f");
     changed |= ImGui::SliderFloat("Base rough", &baseRoughness_, 0.05f, 0.80f,
                                   "%.2f");
@@ -879,7 +936,23 @@ void Viewer::drawUI() {
     changed |= ImGui::SliderInt("Pixel spp", &targetSpp_, 1, 64);
     changed |= ImGui::SliderInt("Resolution %", &resolutionPercent_, 25, 100);
     changed |= ImGui::Checkbox("BVH", &useBvh_);
-    ImGui::SameLine();
+    {
+      const char *splitNames[] = {"Median split", "SAH 16 buckets"};
+      int splitIndex = bvhStrategy_;
+      if (ImGui::Combo("BVH split", &splitIndex, splitNames, 2)) {
+        bvhStrategy_ = splitIndex;
+        bvhNeedsRebuild_ = true;
+        changed = true;
+      }
+    }
+    {
+      const char *scheduleNames[] = {"Rows", "16x16 tiles", "32x16 tiles"};
+      int scheduleIndex = schedule_;
+      if (ImGui::Combo("Task schedule", &scheduleIndex, scheduleNames, 3)) {
+        schedule_ = scheduleIndex;
+        changed = true;
+      }
+    }
     if (ImGui::Checkbox("Denoise", &denoise_)) updateTexture();
     ImGui::SameLine();
     changed |= ImGui::Checkbox("Adaptive", &adaptive_);
@@ -913,8 +986,17 @@ void Viewer::drawUI() {
     ImGui::Text("Environment: %s", envLoaded_ ? "HDR" : "off");
     ImGui::Text("UI FPS: %.1f", io.Framerate);
     ImGui::Text("Render: %s", backgroundPassPending_ ? "working" : "ready");
-    ImGui::Text("Backend: %s", useBvh_ ? "BVH" : "brute force");
+    ImGui::Text("Backend: %s (%s)", useBvh_ ? "BVH" : "brute force",
+                bvhStrategy_ == 1 ? "SAH" : "median");
     ImGui::Text("Shadow: %s", useGlassShadow_ ? "transmissive" : "binary");
+    ImGui::Text("Schedule: %s",
+                schedule_ == 1 ? "16x16" : (schedule_ == 2 ? "32x16" : "rows"));
+    ImGui::Text("Pass %.1f ms  startup %.1f  trace %.1f",
+                lastPassMs_, lastTiming_.startupMs, lastTiming_.traceMs);
+    ImGui::Text("accum %.1f  denoise %.1f  upload %.1f",
+                lastTiming_.accumulateMs, lastTiming_.denoiseMs,
+                lastUploadMs_);
+    ImGui::Text("stale dropped: %lld", staleResultsDropped_);
     {
       const std::vector<std::string> names = rt::nightLightingPresetNames();
       if (lightPresetIndex_ >= 0 &&
@@ -933,9 +1015,21 @@ void Viewer::drawUI() {
 //  主循环
 // ---------------------------------------------------------------------------
 int Viewer::run() {
+  // Steps 19 smoke test: use a quick configuration so the pending pass can be
+  // cancelled and the new pass reaches convergence promptly.
+  if (g_options.resetSmoke) {
+    targetSpp_ = 4;
+    resolutionPercent_ = 50;
+    areaSamples_ = 2;
+    adaptive_ = false;
+    resetAccumulation();
+    std::printf("reset-smoke: screen=%dx%d target_spp=%d\n", accum_.width,
+                accum_.height, targetSpp_);
+  }
   int frame = 0;
   const double started = glfwGetTime();
   double released = 0.0;
+  bool resetTriggered = false;
   while (!glfwWindowShouldClose(window_)) {
     glfwPollEvents();
 
@@ -945,6 +1039,12 @@ int Viewer::run() {
 
     const bool finishedAtFrameStart = samples_ >= targetSpp_ && !previewMode_;
     drawUI();
+
+    if (g_options.resetSmoke && !resetTriggered && backgroundPassPending_) {
+      std::printf("reset-smoke: calling Reset camera while pass is pending\n");
+      resetCamera();
+      resetTriggered = true;
+    }
 
     if (g_options.dragSmoke && !released) {
       const double elapsed = glfwGetTime() - started;
@@ -1005,6 +1105,12 @@ int Viewer::run() {
             pixels[dst + 1] = raw[src + 1];
             pixels[dst + 2] = raw[src + 2];
           }
+        }
+        if (g_options.timing || g_options.resetSmoke || g_options.dragSmoke) {
+          std::printf("viewer_summary: samples=%d target=%d size=%dx%d "
+                      "stale_results_dropped=%lld\n",
+                      samples_, targetSpp_, accum_.width, accum_.height,
+                      staleResultsDropped_);
         }
         const std::string path = g_options.screenshot.empty()
                                      ? "../renders/viewer_smoke.ppm"

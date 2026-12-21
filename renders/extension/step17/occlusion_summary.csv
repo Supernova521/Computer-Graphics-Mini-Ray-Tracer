@@ -1,0 +1,4 @@
+surface,rays,reps,brute_ms,fixed_ms,near_ms,fixed_speedup_vs_brute,near_speedup_vs_brute,brute_prim_per_ray,fixed_aabb_per_ray,fixed_prim_per_ray,near_aabb_per_ray,near_prim_per_ray,fixed_mismatches_vs_brute,near_mismatches_vs_brute,fixed_vs_near_mismatches
+table,512,5,190.9561,1.0994,1.0814,173.6912,176.5823,39588.9375,138.6367,35.6641,138.6367,35.6641,0,0,0
+base,512,5,77.9384,1.2845,1.1487,60.6761,67.8492,16758.3926,145.3125,32.2500,143.7578,30.8086,0,0,0
+wall,512,5,132.8540,1.2322,1.0734,107.8185,123.7693,26650.4648,129.7891,33.5586,125.4141,34.1523,0,0,0
