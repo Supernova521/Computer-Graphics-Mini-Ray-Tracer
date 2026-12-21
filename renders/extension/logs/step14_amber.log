@@ -1,0 +1,5 @@
+﻿scene=step13-transmission-shadow size=640x360 spp=4 scene_prims=3 threads=4
+time=153.4 ms  camera_rays=921600  shadow_rays=631194
+reflect_rays=550452  refract_rays=550452
+primitive_tests=8124150  aabb_tests=2860259  hits=1479949
+backend=bvh  bvh_nodes=1  bvh_build_ms=0.00

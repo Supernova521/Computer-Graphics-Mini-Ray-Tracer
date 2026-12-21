@@ -81,7 +81,7 @@ try {
         -Output "build\night_rt.exe"
 
     Build-Target `
-        -Description "unit tests (steps 1-12)" `
+        -Description "unit tests (steps 1-16)" `
         -Source @("tests\rt_selftest.cpp") `
         -Output "build\rt_selftest.exe"
 

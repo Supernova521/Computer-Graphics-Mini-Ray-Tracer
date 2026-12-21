@@ -67,6 +67,12 @@ struct Scene {
   // 某些场景（夜航星图室）需要与面光源同位置的点光做对照：
   // 记录该点光在 pointLights 中的下标，-1 表示没有。
   int mainPointLightIndex = -1;
+  // 夜航星图室的灯光分组下标（步骤 16），供展台和 CLI 单独开关/实验。
+  int fillPointLightIndex = -1;
+  int beaconFillPointLightIndex = -1;
+  int backFillPointLightIndex = -1;
+  // 当前灯光组合是否允许主灯参与；fill/beacon/back 预设为 false。
+  bool mainLightPresent = true;
 
   // 射线离开场景时的背景颜色（未启用 HDR 环境时使用）。
   glm::vec3 background{0.01f, 0.015f, 0.03f};
@@ -162,6 +168,17 @@ struct Scene {
     // -Z
     addQuad(glm::vec3(x1, y0, z0), glm::vec3(x0, y0, z0),
             glm::vec3(x0, y1, z0), glm::vec3(x1, y1, z0), material);
+  }
+
+  // 场景是否含电介质。阴影查询据此决定：不含玻璃时保持快速二值遮挡；
+  // 含玻璃且开启透射模式时才沿直线逐界面求最近命中。
+  bool hasDielectric() const {
+    for (const Material &m : materials) {
+      if (m.type == MaterialType::Dielectric) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // 解析材质基色（应用贴图）。uv 由 Hit 提供。

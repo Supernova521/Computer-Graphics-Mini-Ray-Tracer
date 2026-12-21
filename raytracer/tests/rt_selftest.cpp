@@ -1,5 +1,5 @@
 // ============================================================================
-//  tests/rt_selftest.cpp  —— 数值/逻辑单元测试（步骤 1–3 及后续部分共用）
+//  tests/rt_selftest.cpp  —— 数值/逻辑单元测试（步骤 1–16 共用）
 // ============================================================================
 //  运行方式：
 //      build\rt_selftest.exe
@@ -13,19 +13,22 @@
 //  5. 采样：同种子可复现、不同维度/像素流独立、均匀性均值、半球 z≥0；
 //  6. 阴影：点光平方反比、遮挡球在灯前/灯后；
 //  7. 反射/折射：镜面公式、Snell、全反射、Fresnel F0、入/出球交点；
-//  8. 递归终止：相对镜面、玻璃球内斜射的结果有限且非负。
+//  8. 递归终止：相对镜面、玻璃球内斜射的结果有限且非负；
+//  9. 步骤 13–16：透射阴影、Beer–Lambert 吸收、黄铜 GGX 与灯光预设。
 // ============================================================================
 
 #include "rt/camera.h"
 #include "rt/core.h"
 #include "rt/geometry.h"
 #include "rt/integrator.h"
+#include "rt/night_scene.h"
 #include "rt/sampling.h"
 #include "rt/scene.h"
 #include "rt/scenes.h"
 
 #include <cmath>
 #include <cstdio>
+#include <string>
 
 namespace {
 
@@ -45,6 +48,11 @@ int g_checks = 0;
 // 浮点近似比较。
 bool approx(float a, float b, float eps = 1e-5f) {
   return std::fabs(a - b) <= eps;
+}
+
+bool approxVec(const glm::vec3 &a, const glm::vec3 &b, float eps = 1e-4f) {
+  return approx(a.x, b.x, eps) && approx(a.y, b.y, eps) &&
+         approx(a.z, b.z, eps);
 }
 
 // ---------------------------------------------------------------------------
@@ -835,10 +843,449 @@ void testGGXAndAreaLight() {
   }
 }
 
+// ---------------------------------------------------------------------------
+//  12. 步骤 13：玻璃透射阴影
+// ---------------------------------------------------------------------------
+void testShadowTransmission() {
+  // 正入射穿过一个半径 0.5 的玻璃球：两个界面的透过率各为 1−0.04。
+  rt::Scene glassScene;
+  const int glass = glassScene.addMaterial(
+      rt::makeDielectric(1.5f, "shadow-glass"));
+  glassScene.addSphere(glm::vec3(0.0f), 0.5f, glass);
+  const rt::Ray through(glm::vec3(-2.0f, 0.0f, 0.0f),
+                        glm::vec3(1.0f, 0.0f, 0.0f), 0.0f, 4.0f);
+  const glm::vec3 T150 = rt::shadowTransmittance(glassScene, through, 4.0f);
+  CHECK(approxVec(T150, glm::vec3(0.9216f), 2e-4f));
+
+  // IOR=1、无吸收：界面没有反射损耗，直线透过率为 1。
+  rt::Scene iorOneScene;
+  const int iorOneGlass = iorOneScene.addMaterial(
+      rt::makeDielectric(1.0f, "ior-one-glass"));
+  iorOneScene.addSphere(glm::vec3(0.0f), 0.5f, iorOneGlass);
+  const glm::vec3 T100 =
+      rt::shadowTransmittance(iorOneScene, through, 4.0f);
+  CHECK(approxVec(T100, glm::vec3(1.0f), 1e-6f));
+
+  // 不透明板在球后、灯前：全遮挡，返回黑色。
+  {
+    rt::Scene blocked = glassScene;
+    const int opaque = blocked.addMaterial(
+        rt::makeLambert(glm::vec3(0.5f), "opaque-board"));
+    blocked.addQuad(glm::vec3(0.9f, -1.0f, -1.0f),
+                    glm::vec3(0.9f, 1.0f, -1.0f),
+                    glm::vec3(0.9f, 1.0f, 1.0f),
+                    glm::vec3(0.9f, -1.0f, 1.0f), opaque);
+    const glm::vec3 T =
+        rt::shadowTransmittance(blocked, through, 4.0f);
+    CHECK(approxVec(T, glm::vec3(0.0f), 1e-6f));
+  }
+
+  // 同一块板移到灯后（线段终点之外）：不影响透射。
+  {
+    rt::Scene beyond = glassScene;
+    const int opaque = beyond.addMaterial(
+        rt::makeLambert(glm::vec3(0.5f), "opaque-board"));
+    beyond.addQuad(glm::vec3(3.0f, -1.0f, -1.0f),
+                   glm::vec3(3.0f, 1.0f, -1.0f),
+                   glm::vec3(3.0f, 1.0f, 1.0f),
+                   glm::vec3(3.0f, -1.0f, 1.0f), opaque);
+    const glm::vec3 T = rt::shadowTransmittance(beyond, through, 4.0f);
+    CHECK(approxVec(T, glm::vec3(0.9216f), 2e-4f));
+  }
+
+  // 二值模式仍把玻璃当遮挡；透射模式返回 RGB。
+  {
+    rt::RenderSettings settings;
+    settings.enableShadows = true;
+    settings.shadowMode = rt::ShadowMode::Binary;
+    const glm::vec3 blocked = rt::lightTransmittance(
+        glassScene, glm::vec3(-2.0f, 0.0f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f),
+        glm::vec3(2.0f, 0.0f, 0.0f), settings, nullptr);
+    CHECK(approxVec(blocked, glm::vec3(0.0f), 1e-6f));
+    settings.shadowMode = rt::ShadowMode::Transmissive;
+    const glm::vec3 transmitted = rt::lightTransmittance(
+        glassScene, glm::vec3(-2.0f, 0.0f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f),
+        glm::vec3(2.0f, 0.0f, 0.0f), settings, nullptr);
+    CHECK(approxVec(transmitted, glm::vec3(0.9216f), 2e-3f));
+  }
+
+  // 平面直射亮度：无球、IOR=1（透射阴影）、IOR=1.5 和旧二值模式。
+  auto planeRadiance = [](bool includeSphere, float ior,
+                          rt::ShadowMode mode) {
+    rt::Scene scene;
+    const int planeMat = scene.addMaterial(
+        rt::makeLambert(glm::vec3(0.8f, 0.8f, 0.8f), "receiver"));
+    if (includeSphere) {
+      const int sphereMat =
+          scene.addMaterial(rt::makeDielectric(ior, "shadow-glass"));
+      scene.addSphere(glm::vec3(0.0f, 2.0f, 0.0f), 0.5f, sphereMat);
+    }
+    rt::PointLight light;
+    light.position = glm::vec3(0.0f, 4.0f, 0.0f);
+    light.intensity = glm::vec3(10.0f);
+    scene.pointLights.push_back(light);
+    scene.ambientEnabled = false;
+
+    rt::RenderSettings settings;
+    settings.enableShadows = true;
+    settings.shadowMode = mode;
+    settings.enablePointLights = true;
+    settings.enableAreaLight = false;
+    settings.enableEnvironment = false;
+    rt::Hit hit;
+    hit.hit = true;
+    hit.position = glm::vec3(0.0f);
+    hit.geometricNormal = glm::vec3(0.0f, 1.0f, 0.0f);
+    hit.normal = hit.geometricNormal;
+    hit.frontFace = true;
+    hit.material = planeMat;
+    const rt::Ray viewRay(glm::vec3(0.0f), glm::vec3(0.0f, -1.0f, 0.0f));
+    rt::Rng rng(123);
+    return rt::shadeSurface(scene, hit, viewRay, settings, rng, nullptr);
+  };
+  const glm::vec3 cNoSphere =
+      planeRadiance(false, 1.0f, rt::ShadowMode::Transmissive);
+  const glm::vec3 cIor100 =
+      planeRadiance(true, 1.0f, rt::ShadowMode::Transmissive);
+  const glm::vec3 cIor150 =
+      planeRadiance(true, 1.5f, rt::ShadowMode::Transmissive);
+  const glm::vec3 cBinary =
+      planeRadiance(true, 1.5f, rt::ShadowMode::Binary);
+  CHECK(cNoSphere.x > 0.0f);
+  CHECK(approxVec(cIor100, cNoSphere, 1e-5f));
+  CHECK(approx(cIor150.x / cNoSphere.x, 0.9216f, 1e-3f));
+  CHECK(approxVec(cBinary, glm::vec3(0.0f), 1e-6f));
+
+  // 真正的“移除球体”对照组：图元数量确实减少一个。
+  const rt::SceneSetup withSphere =
+      rt::makeTransmissionShadowScene(1.5f, true);
+  const rt::SceneSetup noSphere =
+      rt::makeTransmissionShadowScene(1.5f, false);
+  CHECK(withSphere.scene.primitives.size() == 3);
+  CHECK(noSphere.scene.primitives.size() == 2);
+  CHECK(withSphere.enableShadows);
+}
+
+// ---------------------------------------------------------------------------
+//  13. 步骤 14：玻璃厚度与 Beer–Lambert 吸收
+// ---------------------------------------------------------------------------
+void testGlassAbsorption() {
+  const float ln2 = std::log(2.0f);
+  const glm::vec3 sigma(ln2, 0.0f, 0.0f);
+
+  // 单通道 sigmaA=ln2：距离 0/1/2 → 1 / 0.5 / 0.25。
+  CHECK(approxVec(rt::beerLambertTransmittance(sigma, 0.0f),
+                  glm::vec3(1.0f), 1e-6f));
+  CHECK(approxVec(rt::beerLambertTransmittance(sigma, 1.0f),
+                  glm::vec3(0.5f, 1.0f, 1.0f), 1e-5f));
+  CHECK(approxVec(rt::beerLambertTransmittance(sigma, 2.0f),
+                  glm::vec3(0.25f, 1.0f, 1.0f), 1e-5f));
+  // 负距离按 0，负吸收系数被夹到 0。
+  CHECK(approxVec(rt::beerLambertTransmittance(sigma, -1.0f),
+                  glm::vec3(1.0f), 1e-6f));
+  CHECK(approxVec(rt::beerLambertTransmittance(glm::vec3(-5.0f), 2.0f),
+                  glm::vec3(1.0f), 1e-6f));
+
+  // 三个预设：蓝玻璃红吸收更强，琥珀蓝吸收更强。
+  const glm::vec3 blue = rt::glassTintSigmaA(rt::GlassTint::LightBlue);
+  const glm::vec3 amber = rt::glassTintSigmaA(rt::GlassTint::Amber);
+  const glm::vec3 clear = rt::glassTintSigmaA(rt::GlassTint::Clear);
+  CHECK(blue.x > blue.y && blue.y > blue.z);
+  CHECK(amber.z > amber.y && amber.y > amber.x);
+  CHECK(approxVec(clear, glm::vec3(0.0f), 1e-6f));
+  const rt::Material clamped =
+      rt::makeDielectric(1.5f, "clamped", glm::vec3(-1.0f, 0.2f, 0.0f));
+  CHECK(clamped.sigmaA.x == 0.0f && approx(clamped.sigmaA.y, 0.2f));
+
+  // 相机光路：球心入射走过直径 2R；斜射走过较短但可计算的弦长。
+  auto traceThroughGlass = [](float impact, float ior,
+                              const glm::vec3 &glassSigma) {
+    rt::Scene scene;
+    scene.background = glm::vec3(1.0f);
+    const int mat = scene.addMaterial(
+        rt::makeDielectric(ior, "absorbing-sphere", glassSigma));
+    scene.addSphere(glm::vec3(0.0f), 1.0f, mat);
+    rt::RenderSettings settings;
+    settings.enableShadows = false;
+    rt::Rng rng(7);
+    rt::TraceStats stats;
+    const rt::Ray ray(glm::vec3(impact, 0.0f, 3.0f),
+                      glm::vec3(0.0f, 0.0f, -1.0f));
+    return rt::traceRay(scene, ray, 0, settings, rng, &stats);
+  };
+  // IOR 取 1+1e-5：走“折射率相同直通”分支，隔离吸收项，不混入界面损耗。
+  const float transparentIor = 1.00001f;
+  const glm::vec3 centerT =
+      traceThroughGlass(0.0f, transparentIor, sigma);
+  CHECK(approx(centerT.x, 0.25f, 2e-3f));
+  CHECK(approx(centerT.y, 1.0f, 1e-3f));
+  CHECK(approx(centerT.z, 1.0f, 1e-3f));
+  // 偏移 0.6 的平行射线：弦长 = 2√(1−0.6²) = 1.6，T = 2^(−1.6)。
+  const glm::vec3 offAxisT =
+      traceThroughGlass(0.6f, transparentIor, sigma);
+  const float chord = 2.0f * std::sqrt(1.0f - 0.6f * 0.6f);
+  CHECK(approx(offAxisT.x, std::pow(2.0f, -chord), 2e-3f));
+
+  // 阴影光路与相机光路共用吸收函数：正入射 IOR=1.5、直径 1 的球。
+  rt::Scene shadowScene;
+  const int shadowMat = shadowScene.addMaterial(rt::makeDielectric(
+      1.5f, "absorbing-shadow-glass", glm::vec3(ln2, 0.0f, 0.0f)));
+  shadowScene.addSphere(glm::vec3(0.0f), 0.5f, shadowMat);
+  const rt::Ray ray(glm::vec3(-2.0f, 0.0f, 0.0f),
+                    glm::vec3(1.0f, 0.0f, 0.0f), 0.0f, 4.0f);
+  const glm::vec3 shadowT =
+      rt::shadowTransmittance(shadowScene, ray, 4.0f);
+  // 0.96² × exp(−ln2 × 1) = 0.4608。
+  CHECK(approx(shadowT.x, 0.4608f, 1e-3f));
+  CHECK(approx(shadowT.y, 0.9216f, 1e-3f));
+  CHECK(approx(shadowT.z, 0.9216f, 1e-3f));
+}
+
+// ---------------------------------------------------------------------------
+//  14. 步骤 15：黄铜与 GGX 参数
+// ---------------------------------------------------------------------------
+void testBrassAndGGX() {
+  // 纯金属：ambient 常数项不产生漫反射；部分金属度按 (1−metallic) 衰减。
+  auto ambientMetal = [](float metallic) {
+    rt::Scene scene;
+    rt::Material mat = rt::makeMetal(rt::kBrassF0, 0.30f, "metal-test");
+    mat.metallic = metallic;
+    const int id = scene.addMaterial(mat);
+    scene.ambientEnabled = true;
+    scene.ambientColor = glm::vec3(0.5f);
+    rt::RenderSettings settings;
+    settings.enablePointLights = false;
+    settings.enableAreaLight = false;
+    settings.enableEnvironment = false;
+    settings.enableShadows = false;
+    rt::Hit hit;
+    hit.hit = true;
+    hit.position = glm::vec3(0.0f);
+    hit.geometricNormal = glm::vec3(0.0f, 0.0f, 1.0f);
+    hit.normal = hit.geometricNormal;
+    hit.frontFace = true;
+    hit.material = id;
+    const rt::Ray viewRay(glm::vec3(0.0f), glm::vec3(0.0f, 0.0f, -1.0f));
+    rt::Rng rng(5);
+    return rt::shadeSurface(scene, hit, viewRay, settings, rng, nullptr);
+  };
+  const glm::vec3 pureAmbient = ambientMetal(1.0f);
+  const glm::vec3 halfAmbient = ambientMetal(0.5f);
+  const glm::vec3 dielectricAmbient = ambientMetal(0.0f);
+  CHECK(approxVec(pureAmbient, glm::vec3(0.0f), 1e-6f));
+  CHECK(approxVec(halfAmbient, rt::kBrassF0 * 0.25f, 1e-5f));
+  CHECK(approxVec(dielectricAmbient, rt::kBrassF0 * 0.5f, 1e-5f));
+
+  // 粗糙度 0.12 → 0.30 → 0.55 时，离轴位置的高光展宽（f 增大）。
+  {
+    const glm::vec3 N(0.0f, 0.0f, 1.0f);
+    const glm::vec3 V(0.0f, 0.0f, 1.0f);
+    const float angle = glm::radians(25.0f);
+    const glm::vec3 L(std::sin(angle), 0.0f, std::cos(angle));
+    const glm::vec3 f012 = rt::evalDirectBRDF(
+        rt::makeMetal(rt::kBrassF0, 0.12f), rt::kBrassF0, N, V, L);
+    const glm::vec3 f030 = rt::evalDirectBRDF(
+        rt::makeMetal(rt::kBrassF0, 0.30f), rt::kBrassF0, N, V, L);
+    const glm::vec3 f055 = rt::evalDirectBRDF(
+        rt::makeMetal(rt::kBrassF0, 0.55f), rt::kBrassF0, N, V, L);
+    CHECK(f012.x < f030.x && f030.x < f055.x);
+  }
+
+  // 掠射附近：分母下限防止除零/NaN。
+  {
+    const rt::Material mat = rt::makeMetal(rt::kBrassF0, 0.55f);
+    const glm::vec3 N(0.0f, 0.0f, 1.0f);
+    const glm::vec3 grazing =
+        rt::safeNormalize(glm::vec3(1.0f, 0.0f, 1e-6f));
+    const glm::vec3 f = rt::evalDirectBRDF(mat, rt::kBrassF0, N, grazing,
+                                           grazing);
+    CHECK(std::isfinite(f.x) && std::isfinite(f.y) && std::isfinite(f.z));
+    CHECK(f.x >= 0.0f && f.y >= 0.0f && f.z >= 0.0f);
+  }
+
+  // 黄铜旧参数只保留在 metal 场景的对照开关里；默认是纯金属。
+  auto findMaterial = [](rt::Scene &scene, const std::string &name)
+      -> rt::Material * {
+    for (rt::Material &m : scene.materials) {
+      if (m.name == name) {
+        return &m;
+      }
+    }
+    return nullptr;
+  };
+  {
+    rt::SceneSetup pure =
+        rt::makeMetalScene(0.30f, false);
+    rt::Material *m = findMaterial(pure.scene, "brass-ring");
+    CHECK(m != nullptr);
+    if (m) {
+      CHECK(approx(m->roughness, 0.30f));
+      CHECK(approx(m->metallic, 1.0f));
+      CHECK(approx(m->specularScale, 1.0f));
+    }
+    rt::SceneSetup legacy =
+        rt::makeMetalScene(0.30f, true);
+    rt::Material *old = findMaterial(legacy.scene, "brass-ring");
+    CHECK(old != nullptr);
+    if (old) {
+      CHECK(approx(old->roughness, 0.30f));
+      CHECK(approx(old->metallic, 0.0f));
+      CHECK(approx(old->specularScale, 0.12f));
+    }
+  }
+
+  // 星图室四个黄铜部件分别设置粗糙度，且全部为纯金属。
+  {
+    const rt::NightBrassRoughness brass;
+    rt::SceneSetup setup = rt::makeNightScene(1.5f, brass);
+    const struct {
+      const char *name;
+      float roughness;
+    } expected[] = {
+        {"outer-ring-brass", brass.outerRing},
+        {"inner-ring-brass", brass.innerRing},
+        {"base-brass", brass.base},
+        {"mirror-frame-brass", brass.mirrorFrame},
+    };
+    for (const auto &item : expected) {
+      rt::Material *m = findMaterial(setup.scene, item.name);
+      CHECK(m != nullptr);
+      if (m) {
+        CHECK(approx(m->roughness, item.roughness));
+        CHECK(approx(m->metallic, 1.0f));
+        CHECK(approx(m->specularScale, 1.0f));
+      }
+    }
+    CHECK(approx(brass.outerRing, 0.30f));
+    CHECK(approx(brass.innerRing, 0.12f));
+    CHECK(approx(brass.base, 0.55f));
+    CHECK(approx(brass.mirrorFrame, 0.30f));
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  15. 步骤 16：灯光组合、主灯唯一性与航标辅助光位置
+// ---------------------------------------------------------------------------
+void testNightLighting() {
+  const rt::NightLightingPreset finalPreset =
+      rt::nightLightingPreset("final");
+  CHECK(finalPreset.mainEnabled && finalPreset.fillEnabled &&
+        finalPreset.beaconFillEnabled && finalPreset.backFillEnabled);
+  const rt::SceneSetup setup =
+      rt::makeNightScene(1.5f, rt::NightBrassRoughness(), finalPreset);
+  const rt::Scene &scene = setup.scene;
+
+  CHECK(scene.mainLightPresent);
+  CHECK(scene.useAreaLight);
+  CHECK(scene.areaLight.enabled);
+  CHECK(approx(scene.areaLightPower, finalPreset.mainPower));
+  CHECK(approx(scene.areaLight.area(),
+               finalPreset.mainSize.x * finalPreset.mainSize.y, 1e-4f));
+  CHECK(approxVec(scene.areaLight.center(), finalPreset.mainCenter, 1e-4f));
+  CHECK(approxVec(scene.areaLight.totalPower(),
+                  finalPreset.mainColor * finalPreset.mainPower, 1e-2f));
+  CHECK(approx(setup.recommendedExposure, finalPreset.exposure));
+  CHECK(approx(scene.environmentIntensity,
+               finalPreset.environmentIntensity));
+
+  CHECK(scene.mainPointLightIndex >= 0);
+  CHECK(scene.fillPointLightIndex >= 0);
+  CHECK(scene.beaconFillPointLightIndex >= 0);
+  CHECK(scene.backFillPointLightIndex >= 0);
+  if (scene.mainPointLightIndex >= 0) {
+    const rt::PointLight &mainPoint = scene.pointLights[
+        static_cast<size_t>(scene.mainPointLightIndex)];
+    // 主灯只启用一种：默认面光开启时，同位置主点光必须关闭。
+    CHECK(!mainPoint.enabled);
+    CHECK(approxVec(mainPoint.position, finalPreset.mainCenter, 1e-5f));
+    CHECK(approxVec(mainPoint.intensity,
+                    finalPreset.mainColor * finalPreset.mainPower, 1e-2f));
+  }
+  if (scene.fillPointLightIndex >= 0) {
+    CHECK(scene.pointLights[static_cast<size_t>(scene.fillPointLightIndex)]
+              .enabled);
+  }
+  if (scene.beaconFillPointLightIndex >= 0) {
+    const rt::PointLight &beaconFill = scene.pointLights[
+        static_cast<size_t>(scene.beaconFillPointLightIndex)];
+    CHECK(beaconFill.enabled);
+    // 辅助光位于灯芯/灯罩外部，而不是旧的灯芯中心。
+    const glm::vec3 beaconPos(-3.55f, 1.66f, 2.56f);
+    CHECK(glm::length(beaconFill.position - beaconPos) > 0.4f);
+    // 它仍在灯柱/灯罩 AABB 之外：用相关材质图元统计灯具包围盒。
+    rt::AABB lantern;
+    for (const rt::Primitive &p : scene.primitives) {
+      const rt::Material &m =
+          scene.materials[static_cast<size_t>(p.material)];
+      if (m.name == "beacon-core" || m.name == "dark-metal") {
+        lantern.expand(p.bounds);
+      }
+    }
+    CHECK(lantern.valid());
+    CHECK(beaconFill.position.x > lantern.max.x ||
+          beaconFill.position.z > lantern.max.z);
+    CHECK(beaconPos.x >= lantern.min.x && beaconPos.x <= lantern.max.x &&
+          beaconPos.z >= lantern.min.z && beaconPos.z <= lantern.max.z);
+
+    // 从灯罩侧面看：新位置可见，旧位置被灯芯自身遮挡。
+    const glm::vec3 outward =
+        rt::safeNormalize(glm::vec3(beaconFill.position.x - beaconPos.x,
+                                    0.0f, beaconFill.position.z - beaconPos.z));
+    const glm::vec3 sample = beaconPos + outward * 0.25f +
+                             glm::vec3(0.0f, 0.05f, 0.0f);
+    auto visibleFromSample = [&scene, &sample](const glm::vec3 &target) {
+      const glm::vec3 delta = target - sample;
+      const float dist = glm::length(delta);
+      const rt::Ray ray(sample, delta / dist, 0.0f, dist - 1e-4f);
+      return !scene.occluded(ray, ray.tMax);
+    };
+    CHECK(visibleFromSample(beaconFill.position));
+    CHECK(!visibleFromSample(beaconPos));
+  }
+  if (scene.backFillPointLightIndex >= 0) {
+    CHECK(scene.pointLights[static_cast<size_t>(scene.backFillPointLightIndex)]
+              .enabled);
+  }
+
+  // 预设组合：main 只留主灯，fill 只留冷色补光。
+  {
+    const rt::SceneSetup mainOnly = rt::makeNightScene(
+        1.5f, rt::NightBrassRoughness(), rt::nightLightingPreset("main"));
+    CHECK(mainOnly.scene.mainLightPresent);
+    CHECK(mainOnly.scene.areaLight.enabled);
+    if (mainOnly.scene.fillPointLightIndex >= 0) {
+      CHECK(!mainOnly.scene.pointLights[static_cast<size_t>(
+                mainOnly.scene.fillPointLightIndex)].enabled);
+      CHECK(!mainOnly.scene.pointLights[static_cast<size_t>(
+                mainOnly.scene.beaconFillPointLightIndex)].enabled);
+      CHECK(!mainOnly.scene.pointLights[static_cast<size_t>(
+                mainOnly.scene.backFillPointLightIndex)].enabled);
+    }
+    const rt::SceneSetup fillOnly = rt::makeNightScene(
+        1.5f, rt::NightBrassRoughness(), rt::nightLightingPreset("fill"));
+    CHECK(!fillOnly.scene.mainLightPresent);
+    CHECK(!fillOnly.scene.areaLight.enabled);
+    CHECK(!fillOnly.scene.useAreaLight);
+    CHECK(fillOnly.scene.fillPointLightIndex >= 0);
+    if (fillOnly.scene.mainPointLightIndex >= 0) {
+      CHECK(!fillOnly.scene.pointLights[static_cast<size_t>(
+                fillOnly.scene.mainPointLightIndex)].enabled);
+    }
+    if (fillOnly.scene.fillPointLightIndex >= 0) {
+      CHECK(fillOnly.scene.pointLights[static_cast<size_t>(
+                fillOnly.scene.fillPointLightIndex)].enabled);
+      CHECK(!fillOnly.scene.pointLights[static_cast<size_t>(
+                fillOnly.scene.beaconFillPointLightIndex)].enabled);
+      CHECK(!fillOnly.scene.pointLights[static_cast<size_t>(
+                fillOnly.scene.backFillPointLightIndex)].enabled);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
-  std::printf("== rt_selftest (steps 1-12) ==\n");
+  std::printf("== rt_selftest (steps 1-16) ==\n");
   testCamera();
   testSphere();
   testTriangle();
@@ -851,6 +1298,10 @@ int main() {
   testBvhConsistency();
   testGGXAndAreaLight();
   testCylinderCaps();
+  testShadowTransmission();
+  testGlassAbsorption();
+  testBrassAndGGX();
+  testNightLighting();
 
   std::printf("checks: %d, failures: %d\n", g_checks, g_failures);
   if (g_failures == 0) {

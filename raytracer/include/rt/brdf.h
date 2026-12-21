@@ -67,7 +67,9 @@ inline float distributionGGX(float NdotH, float roughness) {
 inline float geometrySchlickGGX(float NdotV, float roughness) {
   const float r = roughness + 1.0f;
   const float k = (r * r) * 0.125f;
-  return NdotV / std::max(NdotV * (1.0f - k) + k, 1e-6f);
+  const float nv = std::max(NdotV, 0.0f);
+  // 掠射时分母趋近 k；k 最小约 0.125，仍显式设下限防止调用者传入异常值。
+  return nv / std::max(nv * (1.0f - k) + k, 1e-6f);
 }
 
 // 完整的 Smith 遮蔽项：视线方向与光源方向各算一次，再相乘。
@@ -109,6 +111,23 @@ inline glm::vec3 fresnelSchlickRoughness(float cosTheta,
 inline float fresnelF0FromIor(float etaRelative) {
   const float f = (etaRelative - 1.0f) / (etaRelative + 1.0f);
   return f * f;
+}
+
+// 无偏振电介质 Fresnel 反射率（步骤 13/14）。
+// 输入 cosI = 入射角余弦，etaRelative = n_incident / n_transmitted。
+// 返回 [0,1]；超过临界角（全反射）时返回 1。
+// 与 Schlick 近似不同，这里在掠射角也保持能量守恒，阴影透射与相机路径共用。
+inline float fresnelDielectric(float cosI, float etaRelative) {
+  const float ci = glm::clamp(cosI, 0.0f, 1.0f);
+  const float eta = std::max(etaRelative, 1e-6f);
+  const float sin2T = eta * eta * std::max(0.0f, 1.0f - ci * ci);
+  if (sin2T >= 1.0f) {
+    return 1.0f;
+  }
+  const float ct = std::sqrt(std::max(0.0f, 1.0f - sin2T));
+  const float rs = (eta * ci - ct) / std::max(eta * ci + ct, 1e-6f);
+  const float rp = (ci - eta * ct) / std::max(ci + eta * ct, 1e-6f);
+  return glm::clamp(0.5f * (rs * rs + rp * rp), 0.0f, 1.0f);
 }
 
 // 由入射方向 I、界面法线 N（朝向入射侧，即 dot(I,N)<0）、相对折射率 η

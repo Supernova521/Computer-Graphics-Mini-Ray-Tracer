@@ -1,16 +1,19 @@
 # 夜航星图室 · Mini Ray Tracer
 
-计算机图形学选题 9 的 CPU 光线追踪项目。目标：搭一台黄铜星仪，让观众在立镜中发现画面外的航标灯，透过玻璃球看到弯折的星图；完成方案中的 12 步开发、六组同机位对照、BVH 性能实验与 OpenGL + ImGui 交互展台。
+计算机图形学选题 9 的 CPU 光线追踪项目。目标：搭一台黄铜星仪，让观众在立镜中发现画面外的航标灯，透过玻璃球看到弯折的星图；完成方案中的 12 步开发、六组同机位对照、BVH 性能实验与 OpenGL + ImGui 交互展台。当前已继续完成路线图的步骤 13–16：玻璃透射阴影与吸收、黄铜材质校准、共享灯光预设与镜中环境。
 
 - 方案原文：[`Mini_Ray_Tracer.html`](Mini_Ray_Tracer.html)
 - 总体计划：[`docs/00-plan.md`](docs/00-plan.md)
+- 后续路线图：[`docs/01-roadmap.md`](docs/01-roadmap.md)
 - 进度总表：[`PROGRESS.md`](PROGRESS.md)
+- [步骤 13–16 开发与验收记录](docs/progress/07-steps-13-16.md)
 - [展台优化记录（后台渲染、自适应采样与降噪）](docs/progress/06-viewer-optimization.md)
 - 逐部分详细记录：[`docs/progress/`](docs/progress/)
 - 构图参考：[`docs/reference/`](docs/reference/)
-- 最终验收拼图：[`renders/final_contact_sheet.png`](renders/final_contact_sheet.png)
-- 主视觉：[`renders/final/final_hero.png`](renders/final/final_hero.png)
-- 展台截图：[`renders/viewer_smoke.png`](renders/viewer_smoke.png)
+- 步骤 12 基准拼图：[`renders/final_contact_sheet.png`](renders/final_contact_sheet.png)
+- 步骤 12 基准主视觉：[`renders/final/final_hero.png`](renders/final/final_hero.png)
+- 步骤 13–16 最终灯光图：[`renders/extension/step16/step16_final.png`](renders/extension/step16/step16_final.png)
+- 展台截图：[`renders/extension/step16/viewer_optics.png`](renders/extension/step16/viewer_optics.png)
 
 ## 第一次读项目
 
@@ -25,8 +28,9 @@
 | 7–8 | AABB + BVH、计时与规模实验、HDR 环境贴图 | ✅ |
 | 9–11 | GGX 金属、蒙特卡洛采样、矩形面光源与软阴影 | ✅ |
 | 12 | 夜航星图室整合、六组同机位对照、ImGui 展台 | ✅ |
+| 13–16 | 玻璃透射阴影、`sigmaA` 吸收、黄铜校准、共享灯光预设与镜中环境 | ✅ |
 
-单元测试累计 **6124 项检查，0 失败**；`verify.py phase1`–`phase5` 全部 PASS。
+当前单元测试累计 **6226 项检查，0 失败**（步骤 1–16）；步骤 13–16 的 `verify_optics.py` 为 **28/28 必需检查通过**。步骤 12 的 `renders/final/` 基准图保留，新验收产物在 `renders/extension/`。
 
 ## 快速开始
 
@@ -47,6 +51,9 @@ powershell -ExecutionPolicy Bypass -File raytracer\scripts\run_phase4.ps1   # �
 
 # 4. 步骤 12：六组同机位对照 + 主视觉
 powershell -ExecutionPolicy Bypass -File raytracer\scripts\run_final.ps1
+
+# 4b. 步骤 13–16：光学与灯光全部图、展台截图和自动验证
+powershell -ExecutionPolicy Bypass -File raytracer\scripts\run_extension_optics.ps1
 
 # 5. 交互展台（构建时会把 GLFW、GLEW 的 DLL 复制到 build\）
 powershell -ExecutionPolicy Bypass -File raytracer\scripts\build.ps1 -Viewer
@@ -93,11 +100,11 @@ project/
 │  ├─ src/stb_image_impl.cpp # stb_image 唯一实现单元
 │  ├─ tools/                 # Hand.fbx → RTMESH1
 │  ├─ tests/rt_selftest.cpp  # 数值 / 逻辑单元测试
-│  ├─ scripts/               # build / run_phase1-4 / run_final / verify / contact sheet
+│  ├─ scripts/               # build / run_phase1-4 / run_final / run_extension_optics / verify / verify_optics / contact sheet
 │  ├─ assets/                # hand_static.mesh、Hand.fbx、studio_small_01_1k.hdr
 │  ├─ third_party/           # stb_image.h、GLM、ImGui、GLFW/GLEW/assimp
 │  └─ build/                 # night_rt.exe、viewer.exe、rt_selftest.exe
-├─ renders/                  # 步骤图、final/、对接图、BVH CSV
+├─ renders/                  # 步骤图、final/（步骤 12 基准）、extension/（步骤 13–16）、BVH CSV
 ├─ docs/
 │  ├─ 00-plan.md
 │  ├─ reference/
@@ -128,6 +135,8 @@ project/
 - `Hit` 同时保存几何法线与着色法线：前者用于正反面 / 阴影偏移 / 折射，后者用于光照。
 - 随机流由 `(seed, pixel, sample, dimension)` 唯一决定，多线程逐字节可复现；`sampleOffset` 支持渐进式累积。
 - 点光 / 面光统一按“入射辐亮度 × BRDF × 余弦 × 可见性”累加；面光按面积采样，灯面缩放时保持正向强度 Le·A。
+- 玻璃阴影默认走直线透射：不透明体挡黑，玻璃界面按 `1−F` 衰减，按介质分段应用 `exp(−sigmaA·d)`；`--shadow-mode binary` 保留旧的二值遮挡。该近似不产生焦散。
+- 夜景灯光位置、尺寸和强度由 `NightLightingPreset` 统一提供；离线 `--light-preset` 与展台下拉共用同一组预设，主灯始终只启用面光或点光之一。
 - BVH：质心最长轴中位数分割、叶 6、近子树优先、遮挡提前退出；与暴力遍历共用 `hitPrecedes` 并列规则。
 
 ## 验证结果摘要
@@ -141,8 +150,12 @@ project/
 - GGX 亮像素 1,486 → 12,261 → 23,310（0.12/0.35/0.65）。
 - 同种子 1/4 线程 MD5 一致；spp 1/4/16 RMSE 0.05406/0.02734/0.01178。
 - 面光源边缘梯度 0.00773 → 0.00708 → 0.00567；M 的 RMSE 0.262/0.128/0.058。
-- 星图室 39,899 图元、16,383 BVH 节点；800×450 / 2 spp / M=4 约 6 s（4 线程）。
-- 六组最终对照 + 主视觉 900×506 全部生成，`phase5` 全部 PASS。
+- 星图室 39,899 图元、16,383 BVH 节点；二值阴影时 800×450 / 2 spp / M=4 约 6 s（4 线程）；默认透射阴影会明显更慢，后续步骤 17/19 优化。
+- 六组最终对照 + 主视觉 900×506 全部生成，`phase5` 全部 PASS（步骤 12 基准；之后灯光参数已更新为步骤 16 的预设）。
+- 步骤 13：无球 vs IOR 1.0 线性最大差 2.38e-7；正入射 IOR 1.5 阴影透射率 0.92160。
+- 步骤 14：淡蓝球心/边缘透过率约 (0.565/0.848/0.935)/(0.599/0.862/0.941)，与 Beer–Lambert 最大相对误差 0.07%；琥珀 0.08%。
+- 步骤 15：纯金属高光覆盖 2.09% → 9.16% → 17.38%（粗糙度 0.12/0.30/0.55）；旧参数 28.73%。
+- 步骤 16：灯面尺寸 ×0.75/1.0/1.5 时 `Le×A` 恒定 (600,516,420)，`Le` 为 303.030/170.455/75.758；`verify_optics.py` 28/28 通过。
 
 ## 阶段开发记录
 
@@ -151,3 +164,4 @@ project/
 - 第 3 部分（步骤 7–8）：[`docs/progress/03-steps-7-8.md`](docs/progress/03-steps-7-8.md)
 - 第 4 部分（步骤 9–11）：[`docs/progress/04-steps-9-11.md`](docs/progress/04-steps-9-11.md)
 - 第 5 部分（步骤 12）：[`docs/progress/05-step-12.md`](docs/progress/05-step-12.md)
+- 扩展步骤 13–16：[`docs/progress/07-steps-13-16.md`](docs/progress/07-steps-13-16.md)

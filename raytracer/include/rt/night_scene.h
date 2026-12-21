@@ -35,6 +35,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <string>
+#include <vector>
 
 namespace rt {
 
@@ -59,10 +60,99 @@ inline glm::mat4 basisFromNormal(const glm::vec3 &position,
 }
 
 // ---------------------------------------------------------------------------
+//  步骤 15：黄铜部件粗糙度（外环 / 内环 / 底座 / 镜框）
+// ---------------------------------------------------------------------------
+//  各部件共享 kBrassF0，但按可见部位分别设定粗糙度：
+//    * 内环靠近球体，保持略光滑以保留清晰亮边；
+//    * 外环取中间值，高光有宽度但不糊成一片；
+//    * 底座接触桌面，使用最粗糙的一档，减少大片镜面高光；
+//    * 镜框较细，取中等偏光滑，保持轮廓。
+struct NightBrassRoughness {
+  float outerRing = 0.30f;
+  float innerRing = 0.12f;
+  float base = 0.55f;
+  float mirrorFrame = 0.30f;
+};
+
+// ---------------------------------------------------------------------------
+//  步骤 16：星图室灯光组合预设
+// ---------------------------------------------------------------------------
+//  位置、尺寸、主灯强度、补光强度和环境强度只在这里定义一次；离线 CLI 和
+//  展台都从这里取最终灯光参数。灯光组合名称：
+//    final       —— 主灯 + 冷色补光 + 航标辅助光 + 相机背后冷光（最终）
+//    main        —— 仅主灯（主灯可用 --area 切为面光或点光）
+//    main-fill   —— 主灯 + 冷色补光
+//    fill        —— 仅冷色补光
+//    beacon      —— 仅航标灯辅助点光（放在灯罩外部，不被灯芯自遮挡）
+//    back        —— 仅相机背后的冷色补光
+struct NightLightingPreset {
+  std::string name = "final";
+  bool mainEnabled = true;
+  bool fillEnabled = true;
+  bool beaconFillEnabled = true;
+  bool backFillEnabled = true;
+
+  glm::vec3 mainCenter{-2.7f, 4.5f, 3.0f};
+  glm::vec2 mainSize{2.2f, 1.6f};
+  float mainPower = 600.0f;
+  glm::vec3 mainColor{1.0f, 0.86f, 0.70f};
+
+  // 冷色补光：右上方勾轮廓。
+  glm::vec3 fillPosition{2.7f, 3.8f, 3.7f};
+  glm::vec3 fillIntensity{6.5f, 11.0f, 18.0f};
+
+  // 航标灯辅助光：放在灯罩/灯芯外部，避免阴影射线先打到自己。
+  glm::vec3 beaconFillPosition{-3.10f, 1.80f, 2.95f};
+  glm::vec3 beaconFillIntensity{2.2f, 1.0f, 0.28f};
+
+  // 相机背后的冷色补光：照亮镜中航标灯杆背后的墙面。
+  glm::vec3 backFillPosition{-6.2f, 3.0f, 5.0f};
+  glm::vec3 backFillIntensity{4.0f, 8.0f, 14.0f};
+
+  glm::vec3 ambientColor{0.018f, 0.014f, 0.008f};
+  float environmentIntensity = 0.75f;
+  float exposure = 1.0f;
+};
+
+inline std::vector<std::string> nightLightingPresetNames() {
+  return {"final", "main", "main-fill", "fill", "beacon", "back"};
+}
+
+inline NightLightingPreset nightLightingPreset(const std::string &name) {
+  NightLightingPreset p;
+  p.name = name;
+  if (name == "main") {
+    p.fillEnabled = false;
+    p.beaconFillEnabled = false;
+    p.backFillEnabled = false;
+  } else if (name == "main-fill") {
+    p.beaconFillEnabled = false;
+    p.backFillEnabled = false;
+  } else if (name == "fill") {
+    p.mainEnabled = false;
+    p.beaconFillEnabled = false;
+    p.backFillEnabled = false;
+  } else if (name == "beacon") {
+    p.mainEnabled = false;
+    p.fillEnabled = false;
+    p.backFillEnabled = false;
+  } else if (name == "back") {
+    p.mainEnabled = false;
+    p.fillEnabled = false;
+    p.beaconFillEnabled = false;
+  } else {
+    p.name = "final";
+  }
+  return p;
+}
+
+// ---------------------------------------------------------------------------
 //  makeNightScene
 // ---------------------------------------------------------------------------
-inline SceneSetup makeNightScene(float ior = 1.5f,
-                                 float ringRoughness = 0.30f) {
+inline SceneSetup makeNightScene(
+    float ior = 1.5f, const NightBrassRoughness &brass = NightBrassRoughness(),
+    const NightLightingPreset &lighting = NightLightingPreset(),
+    const glm::vec3 &glassSigmaA = glm::vec3(0.0f)) {
   SceneSetup setup;
   Scene &scene = setup.scene;
   scene.name = "night-chart-room";
@@ -77,19 +167,22 @@ inline SceneSetup makeNightScene(float ior = 1.5f,
       makeLambert(glm::vec3(0.035f, 0.060f, 0.095f), "back-wall"));
   const int slatMat = scene.addMaterial(
       makeLambert(glm::vec3(0.050f, 0.082f, 0.125f), "wall-slat"));
-  const int brassMat =
-      scene.addMaterial(makeMetal(kBrassF0, 0.30f, "brass"));
-  const int brassPolished =
-      scene.addMaterial(makeMetal(kBrassF0, 0.18f, "brass-polished"));
+  // 相机背后的墙单独使用略亮的冷色材质，与主背墙区分，便于镜中背景读出。
+  const int rearWallMat = scene.addMaterial(
+      makeLambert(glm::vec3(0.055f, 0.085f, 0.145f), "camera-back-wall"));
+  // 四类黄铜部件均使用纯金属 GGX（metallic=1, specularScale=1），
+  // 不再用“伪漫反射 + 缩小镜面项”的旧参数。粗糙度分别从参数取。
+  const int outerRingMat = scene.addMaterial(
+      makeMetal(kBrassF0, brass.outerRing, "outer-ring-brass"));
+  const int innerRingMat = scene.addMaterial(
+      makeMetal(kBrassF0, brass.innerRing, "inner-ring-brass"));
+  const int baseBrassMat = scene.addMaterial(
+      makeMetal(kBrassF0, brass.base, "base-brass"));
+  const int mirrorFrameMat = scene.addMaterial(
+      makeMetal(kBrassF0, brass.mirrorFrame, "mirror-frame-brass"));
   const int darkMetal =
       scene.addMaterial(makeMetal(glm::vec3(0.10f, 0.09f, 0.08f), 0.42f,
                                  "dark-metal"));
-  const int ringMat =
-      scene.addMaterial(makeMetal(kBrassF0, ringRoughness, "ring-brass"));
-  // 黄铜环：保留金色漫反射本体，镜面高光缩小为边缘亮边。
-  // （第 9/11 步的纯 GGX 金属验证仍用 metallic=1、specularScale=1。）
-  scene.materials[static_cast<size_t>(ringMat)].metallic = 0.0f;
-  scene.materials[static_cast<size_t>(ringMat)].specularScale = 0.12f;
 
   // -------------------------------------------------------------------------
   //  石台 + 前缘黄铜镶边
@@ -97,7 +190,7 @@ inline SceneSetup makeNightScene(float ior = 1.5f,
   scene.addBox(glm::vec3(-3.2f, -0.12f, -1.5f),
                glm::vec3(3.2f, 0.0f, 1.6f), stoneMat);
   scene.addBox(glm::vec3(-3.2f, -0.12f, 1.56f),
-               glm::vec3(3.2f, -0.025f, 1.62f), brassMat);
+               glm::vec3(3.2f, -0.025f, 1.62f), baseBrassMat);
 
   // -------------------------------------------------------------------------
   //  背墙 + 竖向壁板
@@ -113,11 +206,13 @@ inline SceneSetup makeNightScene(float ior = 1.5f,
   }
 
   // 相机身后的暗蓝墙：镜面反射时提供“房间”背景，而不是纯黑。
-  // 面法线 −Z，面积光从前方照亮它；相机朝 −Z 看，不会直接看到这面墙。
-  scene.addQuad(glm::vec3(5.0f, -1.0f, 6.5f),
-                glm::vec3(-5.0f, -1.0f, 6.5f),
-                glm::vec3(-5.0f, 5.0f, 6.5f),
-                glm::vec3(5.0f, 5.0f, 6.5f), wallMat);
+  // 面法线 −Z，主灯和背后的冷色补光从前方照亮它；相机朝 −Z 看，不会直接
+  // 看到这面墙。几何宽度扩到 x∈[−9,9]：镜面看到的是相机背后很靠左的墙段，
+  // 原先 10 单位宽的墙只覆盖其中一小条，导致镜中背景大面积纯黑。
+  scene.addQuad(glm::vec3(9.0f, -1.0f, 6.5f),
+                glm::vec3(-9.0f, -1.0f, 6.5f),
+                glm::vec3(-9.0f, 7.0f, 6.5f),
+                glm::vec3(9.0f, 7.0f, 6.5f), rearWallMat);
 
   // -------------------------------------------------------------------------
   //  星图背板
@@ -143,23 +238,23 @@ inline SceneSetup makeNightScene(float ior = 1.5f,
   const float frameDepth1 = chartZ + 0.035f;
   scene.addBox(glm::vec3(chartLeft - 0.06f, chartBottom - 0.06f, frameDepth0),
                glm::vec3(chartRight + 0.06f, chartBottom, frameDepth1),
-               brassPolished);
+               mirrorFrameMat);
   scene.addBox(glm::vec3(chartLeft - 0.06f, chartTop, frameDepth0),
                glm::vec3(chartRight + 0.06f, chartTop + 0.06f, frameDepth1),
-               brassPolished);
+               mirrorFrameMat);
   scene.addBox(glm::vec3(chartLeft - 0.06f, chartBottom, frameDepth0),
-               glm::vec3(chartLeft, chartTop, frameDepth1), brassPolished);
+               glm::vec3(chartLeft, chartTop, frameDepth1), mirrorFrameMat);
   scene.addBox(glm::vec3(chartRight, chartBottom, frameDepth0),
                glm::vec3(chartRight + 0.06f, chartTop, frameDepth1),
-               brassPolished);
+               mirrorFrameMat);
 
   // -------------------------------------------------------------------------
   //  玻璃球 + 底座
   // -------------------------------------------------------------------------
   const glm::vec3 sphereCenter(0.62f, 1.22f, 0.10f);
   const float sphereRadius = 0.78f;
-  const int glassMat =
-      scene.addMaterial(makeDielectric(ior, "glass-sphere"));
+  const int glassMat = scene.addMaterial(
+      makeDielectric(ior, "glass-sphere", glassSigmaA));
   scene.addSphere(sphereCenter, sphereRadius, glassMat);
 
   const TriangleMesh baseCylinder = makeCylinderMesh(0.26f, 0.10f, 64);
@@ -171,22 +266,22 @@ inline SceneSetup makeNightScene(float ior = 1.5f,
                        glm::translate(glm::mat4(1.0f),
                                       glm::vec3(sphereCenter.x, 0.0f,
                                                 sphereCenter.z)),
-                       brassMat, true);
+                       baseBrassMat, true);
   addMeshToScene(scene, stemCylinder,
                        glm::translate(glm::mat4(1.0f),
                                       glm::vec3(sphereCenter.x, 0.10f,
                                                 sphereCenter.z)),
-                       brassMat, true);
+                       baseBrassMat, true);
   addMeshToScene(scene, cupCylinder,
                        glm::translate(glm::mat4(1.0f),
                                       glm::vec3(sphereCenter.x, 0.44f,
                                                 sphereCenter.z)),
-                       brassPolished, true);
+                       baseBrassMat, true);
   addMeshToScene(
       scene, baseTorus,
       glm::translate(glm::mat4(1.0f),
                      glm::vec3(sphereCenter.x, 0.40f, sphereCenter.z)),
-      brassMat, true);
+      baseBrassMat, true);
 
   // -------------------------------------------------------------------------
   //  两圈黄铜环
@@ -199,7 +294,7 @@ inline SceneSetup makeNightScene(float ior = 1.5f,
                            glm::vec3(1.0f, 0.0f, 0.0f));
   ringAModel = glm::rotate(ringAModel, glm::radians(8.0f),
                            glm::vec3(0.0f, 1.0f, 0.0f));
-  addMeshToScene(scene, ringA, ringAModel, ringMat, true);
+  addMeshToScene(scene, ringA, ringAModel, outerRingMat, true);
 
   glm::mat4 ringBModel = glm::translate(glm::mat4(1.0f), sphereCenter);
   ringBModel = glm::rotate(ringBModel, glm::radians(68.0f),
@@ -208,7 +303,7 @@ inline SceneSetup makeNightScene(float ior = 1.5f,
                            glm::vec3(0.0f, 1.0f, 0.0f));
   ringBModel = glm::rotate(ringBModel, glm::radians(-14.0f),
                            glm::vec3(0.0f, 0.0f, 1.0f));
-  addMeshToScene(scene, ringB, ringBModel, ringMat, true);
+  addMeshToScene(scene, ringB, ringBModel, innerRingMat, true);
 
   // -------------------------------------------------------------------------
   //  立镜：圆盘 + 黄铜框 + 支架
@@ -237,7 +332,7 @@ inline SceneSetup makeNightScene(float ior = 1.5f,
   addMeshToScene(scene, mirrorFrame,
                  glm::translate(glm::mat4(1.0f), mirrorNormal * 0.02f) *
                      mirrorBasis,
-                 brassPolished, true);
+                 mirrorFrameMat, true);
 
   // 支架：从桌面到镜子最低点。
   const glm::vec3 mirrorUp = glm::vec3(mirrorBasis[1]);
@@ -247,13 +342,13 @@ inline SceneSetup makeNightScene(float ior = 1.5f,
                glm::vec3(mirrorCenter.x + 0.045f,
                          std::max(0.1f, mirrorBottomY),
                          mirrorCenter.z + 0.045f),
-               brassMat);
+               baseBrassMat);
   const TriangleMesh mirrorBase = makeCylinderMesh(0.22f, 0.07f, 64);
   addMeshToScene(
       scene, mirrorBase,
       glm::translate(glm::mat4(1.0f),
                      glm::vec3(mirrorCenter.x, 0.0f, mirrorCenter.z)),
-      brassMat, true);
+      baseBrassMat, true);
 
   // -------------------------------------------------------------------------
   //  画外航标灯
@@ -320,47 +415,59 @@ inline SceneSetup makeNightScene(float ior = 1.5f,
   // -------------------------------------------------------------------------
   //  灯光
   // -------------------------------------------------------------------------
-  // 暖色主灯：矩形面光源，法线朝下，覆盖仪器与星图。
-  const glm::vec3 mainLightCenter(-2.7f, 4.5f, 3.0f);
-  scene.areaLight.edgeU = glm::vec3(2.2f, 0.0f, 0.0f);
-  scene.areaLight.edgeV = glm::vec3(0.0f, 0.0f, 1.6f);
-  scene.areaLight.corner =
-      mainLightCenter - 0.5f * (scene.areaLight.edgeU + scene.areaLight.edgeV);
-  scene.areaLightColor = glm::vec3(1.0f, 0.86f, 0.70f);
-  scene.areaLightPower = 1100.0f;
-  scene.areaLight.enabled = true;
+  // 主灯：默认矩形面光，位置/尺寸/强度来自共享预设。
+  scene.areaLight.edgeU = glm::vec3(lighting.mainSize.x, 0.0f, 0.0f);
+  scene.areaLight.edgeV = glm::vec3(0.0f, 0.0f, lighting.mainSize.y);
+  scene.areaLight.corner = lighting.mainCenter -
+                           0.5f * (scene.areaLight.edgeU + scene.areaLight.edgeV);
+  scene.areaLightColor = lighting.mainColor;
+  scene.areaLightPower = lighting.mainPower;
+  // 只启用一种主灯：面光本体由调用者按 --area / 展台开关决定；此处先按
+  // 预设记录“主灯是否参与”。--light-preset fill/beacon/back 关闭主灯。
+  scene.areaLight.enabled = lighting.mainEnabled;
   scene.areaLight.setTotalPower(scene.areaLightPower, scene.areaLightColor);
-  scene.useAreaLight = true;
+  scene.useAreaLight = lighting.mainEnabled;
+  scene.mainLightPresent = lighting.mainEnabled;
 
-  // 同位置点光源：默认关闭；--area 0 时 main 会启用它，作为第 4 步的对照。
+  // 同位置点光源：默认关闭；--area 0 时命令行/展台启用它，并关闭面光。
   PointLight mainPoint;
-  mainPoint.position = mainLightCenter;
+  mainPoint.position = lighting.mainCenter;
   mainPoint.intensity = scene.areaLightColor * scene.areaLightPower;
   mainPoint.enabled = false;
   scene.pointLights.push_back(mainPoint);
   scene.mainPointLightIndex =
       static_cast<int>(scene.pointLights.size()) - 1;
 
-  // 冷色弱补光：右上方勾出轮廓。
+  // 冷色补光：右上方勾出轮廓。
   PointLight fill;
-  fill.position = glm::vec3(2.7f, 3.8f, 3.7f);
-  fill.intensity = glm::vec3(2.0f, 3.0f, 5.0f);
+  fill.position = lighting.fillPosition;
+  fill.intensity = lighting.fillIntensity;
+  fill.enabled = lighting.fillEnabled;
   scene.pointLights.push_back(fill);
+  scene.fillPointLightIndex = static_cast<int>(scene.pointLights.size()) - 1;
 
-  // 航标灯附近的小暖光：照亮笼架与镜框，让镜中灯具有细节。
+  // 航标灯辅助点光：移到灯罩/灯芯外部，仍按真实几何做遮挡查询。
   PointLight beaconFill;
-  beaconFill.position = beaconPos;
-  beaconFill.intensity = glm::vec3(0.8f, 0.4f, 0.10f);
+  beaconFill.position = lighting.beaconFillPosition;
+  beaconFill.intensity = lighting.beaconFillIntensity;
+  beaconFill.enabled = lighting.beaconFillEnabled;
   scene.pointLights.push_back(beaconFill);
+  scene.beaconFillPointLightIndex =
+      static_cast<int>(scene.pointLights.size()) - 1;
 
-  // 相机身后的冷色弱光：给镜面反射提供深蓝房间背景。
+  // 相机背后的冷色补光：专门照亮镜中灯杆背后的墙面。
   PointLight backFill;
-  backFill.position = glm::vec3(1.6f, 3.0f, 5.95f);
-  backFill.intensity = glm::vec3(0.5f, 1.0f, 2.0f);
+  backFill.position = lighting.backFillPosition;
+  backFill.intensity = lighting.backFillIntensity;
+  backFill.enabled = lighting.backFillEnabled;
   scene.pointLights.push_back(backFill);
+  scene.backFillPointLightIndex =
+      static_cast<int>(scene.pointLights.size()) - 1;
 
   scene.ambientEnabled = true;
-  scene.ambientColor = glm::vec3(0.035f, 0.026f, 0.014f);
+  scene.ambientColor = lighting.ambientColor;
+  scene.environmentIntensity = lighting.environmentIntensity;
+  setup.recommendedExposure = lighting.exposure;
 
   // -------------------------------------------------------------------------
   //  机位（方案指定，全部对照图共用）

@@ -1,19 +1,19 @@
 # 第 12 步　把星图室装起来，并逐帧显示在展台
 
-主画面有三个读图锚点。左侧立镜里能找到画面外的航标灯，中间玻璃球让背板的星线弯折，黄铜双环用高光把轮廓从深蓝背景中提出来。从 [makeNightScene（night_scene.h L64）](../../raytracer/include/rt/night_scene.h#L64) 打开源码，就能按顺序找到这些几何、材质和灯光。[主视觉](../../renders/final/final_hero.png) · [六组拼图](../../renders/final_contact_sheet.png) · [展台截图](../../renders/viewer_smoke.png)
+主画面有三个读图锚点。左侧立镜里能找到画面外的航标灯，中间玻璃球让背板的星线弯折，黄铜双环用高光把轮廓从深蓝背景中提出来。从 [makeNightScene（night_scene.h L152）](../../raytracer/include/rt/night_scene.h#L152) 打开源码，就能按顺序找到这些几何、材质和灯光。步骤 13–16 已更新材质、透射阴影与共享灯光预设，详见 [07-steps-13-16.md](../progress/07-steps-13-16.md)。[步骤 12 基准主视觉](../../renders/final/final_hero.png) · [步骤 13–16 最终灯光](../../renders/extension/step16/step16_final.png) · [六组拼图](../../renders/final_contact_sheet.png) · [展台截图](../../renders/extension/step16/viewer_optics.png)
 
 ## 1. 主场景怎样搭出来
 
-离线的 `render --scene night` 和展台的初始化都调用同一个 `makeNightScene(ior,ringRoughness)`。它返回 `SceneSetup`，包含图元、光源、纹理和固定机位。坐标 y 向上，桌面 y=0，相机位于 +Z 一侧。
+离线的 `render --scene night` 和展台的初始化都调用同一个 `makeNightScene(ior, brass, lighting, glassSigmaA)`（后三项有默认值）。它返回 `SceneSetup`，包含图元、光源、纹理和固定机位。坐标 y 向上，桌面 y=0，相机位于 +Z 一侧。
 
 | 在场景函数里按顺序找 | 要看哪个函数，理解哪项数据 |
 |---|---|
 | 石台、金边、背墙和木条 | [addBox（scene.h L143）](../../raytracer/include/rt/scene.h#L143) 把轴对齐盒的八个角组成六个朝外四边形，[addQuad（scene.h L130）](../../raytracer/include/rt/scene.h#L130) 把每面分成两片三角形，所以每盒产生 12 个三角形。在 `z=−2.72` 放背墙，另在相机后侧布置遮光墙，镜子和玻璃的二次射线能击中它。 |
 | 星图与黄铜框 | [makeStarChartTexture（starchart.h L164）](../../raytracer/include/rt/starchart.h#L164) 在 CPU 生成 1024×696 的 RGB 纹理。挂到漫反射背板的材质后，把四角 UV 贴到 `z=−2.60` 的两三角形上。四条金属盒围住边。 |
-| 实心玻璃、底座与双环 | 玻璃中心 (0.62,1.22,0.10)、半径 0.78，仍用解析球。[makeCylinderMesh（mesh.h L311）](../../raytracer/include/rt/mesh.h#L311) 生成底座，[makeTorusMesh（mesh.h L218）](../../raytracer/include/rt/mesh.h#L218) 生成双环，再分别旋转平移。环材质保留漫反射的金色，代码把 `metallic` 设为 0、`specularScale` 设为 0.12，让 GGX 高光作为亮边。测试架里的纯金属仍使用 1 和 1。 |
+| 实心玻璃、底座与双环 | 玻璃中心 (0.62,1.22,0.10)、半径 0.78，仍用解析球。[makeCylinderMesh（mesh.h L311）](../../raytracer/include/rt/mesh.h#L311) 生成底座，[makeTorusMesh（mesh.h L218）](../../raytracer/include/rt/mesh.h#L218) 生成双环，再分别旋转平移。步骤 13–16 后，外环、内环、底座、镜框分别使用独立纯金属材质和粗糙度（0.30 / 0.12 / 0.55 / 0.30），旧版 `metallic=0, specularScale=0.12` 仅保留在 `--brass-legacy` 对照中，详见 [07-steps-13-16.md](../progress/07-steps-13-16.md)。 |
 | 镜面圆盘 | [makeDiskMesh（mesh.h L278）](../../raytracer/include/rt/mesh.h#L278) 建圆心加圆周的三角扇，局部法线 +Z。将「从镜面指向相机」与「从镜面指向灯」的单位向量相加、归一化，得到目标镜面法线。该角平分方向让相机沿镜中心出的反射指向灯。 |
 | 镜面姿态 | [basisFromNormal（night_scene.h L43）](../../raytracer/include/rt/night_scene.h#L43) 用世界上方向和目标法线取两次叉积，得到局部 X、Y 轴。把右、上、法线放进矩阵前三列，世界位置放最后一列。这样局部圆盘的 +Z 就转到所需世界方向。 |
-| 航标灯及主照明 | 航标灯是发光圆柱和金属支架。点灯与面灯共享中心 (−2.7,4.5,3.0)，切换其中一种作为主照明。另有低强度点光做冷补光、航标灯补光和背侧补光。场景仍使用较弱的常量环境项。 |
+| 航标灯及主照明 | 航标灯是发光圆柱和金属支架。点灯与面灯共享中心 (−2.7,4.5,3.0)，切换其中一种作为主照明。步骤 13–16 后主灯位置、面积、强度、冷色补光、航标辅助光和相机背后冷光都由共享的 `NightLightingPreset` 提供；航标辅助光已移到灯罩外部，背后墙扩大并单独使用冷色照明。场景仍使用较弱的常量环境项。 |
 | 固定相机 | `Camera::lookAt((0.1,2,6.25),(0,1.14,−0.05),31°)`。离线成片调整输出大小时复用此机位；展台可拖动相机再通过 Reset camera 回到初始位置。 |
 
 圆柱函数先生成底圈和顶圈的侧壁顶点，侧法线沿径向；再为端盖生成单独的圆心和顶点圈，端盖法线固定为上下方向。两套顶点允许侧壁与盖子的交界有一条硬边。按圆周参数递增排列，底盖得到 −Y，顶盖翻转绕序得到 +Y。[testCylinderCaps（rt_selftest.cpp L709）](../../raytracer/tests/rt_selftest.cpp#L709) 从上下各发一条射线确认端盖为正面命中，且几何法线符号正确。圆盘是一个平面三角扇，扇形索引复用圆心，最后一片用取模连接首尾。

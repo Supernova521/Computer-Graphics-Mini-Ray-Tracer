@@ -1,0 +1,5 @@
+﻿scene=night-chart-room size=640x360 spp=2 scene_prims=39899 threads=4
+time=1746.0 ms  camera_rays=460800  shadow_rays=562186
+reflect_rays=259159  refract_rays=232379
+primitive_tests=64754039  aabb_tests=285271330  hits=1078551
+backend=bvh  bvh_nodes=16383  bvh_build_ms=15.46

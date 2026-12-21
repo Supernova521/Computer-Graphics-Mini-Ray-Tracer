@@ -1,0 +1,5 @@
+﻿scene=step9-metal size=800x450 spp=6 scene_prims=17922 threads=4
+time=927.6 ms  camera_rays=2160000  shadow_rays=0
+reflect_rays=0  refract_rays=0
+primitive_tests=18624159  aabb_tests=105519596  hits=2160000
+backend=bvh  bvh_nodes=8191  bvh_build_ms=4.08

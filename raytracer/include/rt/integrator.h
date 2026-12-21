@@ -1,15 +1,16 @@
 // ============================================================================
-//  rt/integrator.h  —— Whitted 光线追踪主循环（步骤 1–5 逐步扩展）
+//  rt/integrator.h  —— Whitted 光线追踪主循环（步骤 1–16 逐步扩展）
 // ============================================================================
 //  模块职责
 //  ---------------------------------------------------------------------------
 //  1. RenderSettings：分辨率、spp、递归深度、随机种子、线程数、调试模式、
-//     阴影/环境/面光源等开关；
+//     阴影模式/环境/面光源等开关；
 //  2. traceRay：从一条射线出发，求最近命中，调用 shadeSurface；镜面/玻璃
-//     会在后续部分加入递归；
-//  3. shadeSurface：自发光 → 直接光（Lambert/GGX）+ 阴影；
-//  4. renderImage：逐像素、逐样本发射相机射线，线性累加，多线程按行分块；
-//  5. 统计每条射线的图元测试次数与耗时（步骤 7/10 的性能对照）。
+//     递归追踪，并按介质吸收系数对每段计长；
+//  3. shadeSurface：自发光 → 直接光（Lambert/GGX）+ 二值遮挡或玻璃透射率；
+//  4. shadowTransmittance / lightTransmittance：步骤 13–14 的直线透射率；
+//  5. renderImage：逐像素、逐样本发射相机射线，线性累加，多线程按行分块；
+//  6. 统计每条射线的图元测试次数与耗时（步骤 7/10 的性能对照）。
 //
 //  采样与可复现性
 //  ---------------------------------------------------------------------------
@@ -55,6 +56,17 @@ enum class DebugMode : int {
 };
 
 // ---------------------------------------------------------------------------
+//  阴影模式
+// ---------------------------------------------------------------------------
+//  Binary       —— 阴影射线碰到任何物体即遮挡（旧行为，保留作对照）。
+//  Transmissive —— 沿直线累计电介质界面透过率与体内吸收（步骤 13/14）。
+//                  这是直线估算，不改变方向，不产生焦散。
+enum class ShadowMode : int {
+  Binary = 0,
+  Transmissive = 1,
+};
+
+// ---------------------------------------------------------------------------
 //  渲染设置
 // ---------------------------------------------------------------------------
 struct RenderSettings {
@@ -83,6 +95,7 @@ struct RenderSettings {
   bool stratifyLight = false;
   bool centerPixel = false;
   bool progressiveJitter = false;
+  ShadowMode shadowMode = ShadowMode::Transmissive;
 };
 
 // ---------------------------------------------------------------------------
@@ -130,7 +143,7 @@ inline glm::vec3 debugColor(const Hit &hit, const Ray &ray, DebugMode mode) {
   }
 }
 
-// 点光和面光共用这段有限的几何可见性查询。
+// 点光和面光共用的二值几何可见性查询。
 inline bool lightVisible(const Scene &scene, const glm::vec3 &position,
                          const glm::vec3 &geometricNormal, const glm::vec3 &target,
                          TraceStats *stats) {
@@ -145,6 +158,115 @@ inline bool lightVisible(const Scene &scene, const glm::vec3 &position,
   }
   const Ray shadow(origin, delta / distance, kRayOffset, distance - kRayOffset);
   return !scene.occluded(shadow, shadow.tMax, stats);
+}
+
+// ---------------------------------------------------------------------------
+//  透射率查询（步骤 13）
+// ---------------------------------------------------------------------------
+//  沿一条有限直线段（origin → origin + tMax·dir）求出射光还剩多少能量。
+//  返回 RGB 透过率，范围为 [0,1]：
+//    * 不透明物体（Lambert / Metal / Mirror / Emissive）→ 立即返回黑色；
+//    * 透明界面 → 逐次乘 (1 − F)，F 由无偏振 Fresnel 公式得到；
+//    * 介质内部 → 乘 exp(−sigmaA · 段长)（步骤 14）；
+//    * 折射率相同（|ior−1|<1e-4）的界面不产生界面损耗，直接通过。
+//
+//  重要限制：这里只沿着原直线查询，不按 Snell 改变方向，也不产生焦散。
+//  先支持空气中的单个实心玻璃球；对多球相交、嵌套介质尚未做完整介质栈。
+//  每次遇到界面后前移 kRayOffset 并缩短剩余长度，最多处理
+//  kMaxShadowInterfaces 个交点，避免自相交与死循环。
+// ---------------------------------------------------------------------------
+constexpr int kMaxShadowInterfaces = 16;
+
+inline glm::vec3 shadowTransmittance(const Scene &scene, const Ray &ray,
+                                     float tMax,
+                                     TraceStats *stats = nullptr) {
+  glm::vec3 transmittance(1.0f);
+  if (!(tMax > 0.0f)) {
+    return transmittance;
+  }
+
+  const glm::vec3 dir = safeNormalize(ray.dir);
+  glm::vec3 origin = ray.origin;
+  float remaining = tMax;
+  const Material *medium = nullptr;  // 当前直线段所在的介质；空气为 nullptr
+
+  for (int interfaceCount = 0;
+       interfaceCount < kMaxShadowInterfaces && remaining > kRayOffset;
+       ++interfaceCount) {
+    Ray segment(origin, dir, 0.0f, remaining);
+    Hit hit;
+    if (!scene.closestHit(segment, hit, stats)) {
+      break;
+    }
+
+    // 从上一个界面走到当前界面的这段距离处于哪种介质中。
+    if (medium) {
+      transmittance *= beerLambertTransmittance(medium->sigmaA, hit.t);
+    }
+
+    const Material &material =
+        scene.materials[static_cast<size_t>(hit.material)];
+    if (material.type != MaterialType::Dielectric) {
+      return glm::vec3(0.0f);  // 不透明遮挡：影子为全黑
+    }
+
+    const float ior = (material.ior > 1e-4f) ? material.ior : 1.5f;
+    // 两侧折射率相同：界面不产生反射损耗。
+    if (std::fabs(ior - 1.0f) > 1e-4f) {
+      // 法线朝向入射侧，保证 cosI ≥ 0。
+      const glm::vec3 N =
+          hit.frontFace ? hit.geometricNormal : -hit.geometricNormal;
+      const float cosI = glm::clamp(-glm::dot(N, dir), 0.0f, 1.0f);
+      const float eta = hit.frontFace ? (1.0f / ior) : ior;
+      const float F = fresnelDielectric(cosI, eta);
+      transmittance *= (1.0f - F);
+    }
+
+    // 空气中的单个实心球：进入后位于该介质，离开后回到空气。
+    medium = hit.frontFace ? &material : nullptr;
+
+    // 越过交点，向前偏移，缩短剩余线段。
+    const float advance = hit.t + kRayOffset;
+    if (advance >= remaining) {
+      remaining = 0.0f;
+      break;
+    }
+    origin = hit.position + dir * kRayOffset;
+    remaining -= advance;
+  }
+
+  // 如果灯位于介质内部（或达到交点上限时仍在介质中），最后一段也要吸收。
+  if (medium) {
+    transmittance *= beerLambertTransmittance(medium->sigmaA, remaining);
+  }
+  return glm::clamp(transmittance, glm::vec3(0.0f), glm::vec3(1.0f));
+}
+
+// 统一的可见性/透射率入口：二值模式保持旧的快速 occluded 查询，
+// 透射模式只在场景确实含电介质时才做逐界面最近命中。
+inline glm::vec3 lightTransmittance(const Scene &scene,
+                                    const glm::vec3 &position,
+                                    const glm::vec3 &geometricNormal,
+                                    const glm::vec3 &target,
+                                    const RenderSettings &settings,
+                                    TraceStats *stats) {
+  const glm::vec3 origin = position + geometricNormal * kRayOffset;
+  const glm::vec3 delta = target - origin;
+  const float distance = glm::length(delta);
+  if (distance <= 2.0f * kRayOffset || !settings.enableShadows) {
+    return glm::vec3(1.0f);
+  }
+  if (stats) {
+    ++stats->shadowRays;
+  }
+  const float tMax = distance - kRayOffset;
+  const Ray shadow(origin, delta / distance, kRayOffset, tMax);
+  if (settings.shadowMode == ShadowMode::Transmissive &&
+      scene.hasDielectric()) {
+    return shadowTransmittance(scene, shadow, tMax, stats);
+  }
+  return scene.occluded(shadow, tMax, stats) ? glm::vec3(0.0f)
+                                             : glm::vec3(1.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -189,8 +311,14 @@ inline glm::vec3 shadeSurface(const Scene &scene, const Hit &hit,
   glm::vec3 color(0.0f);
 
   // 环境光/环境项：首版只做常数环境，HDR 在步骤 8 接入。
+  // 金属度工作流下，纯金属没有漫反射，因此环境常数项也按 (1−metallic)
+  // 衰减；否则纯金属会出现额外的“金色漫反射”，与 GGX 金属定义矛盾。
   if (scene.ambientEnabled) {
-    color += mul(albedo, scene.ambientColor);
+    const float ambientDiffuse =
+        (mat.type == MaterialType::Metal)
+            ? (1.0f - glm::clamp(mat.metallic, 0.0f, 1.0f))
+            : 1.0f;
+    color += mul(albedo * ambientDiffuse, scene.ambientColor);
   }
 
   // 逐点光源累加（可用 --point 0 关闭，做面光源对照）。
@@ -213,14 +341,14 @@ inline glm::vec3 shadeSurface(const Scene &scene, const Hit &hit,
         continue;
       }
 
-      if (settings.enableShadows &&
-          !lightVisible(scene, hit.position, Ng, light.position, stats)) {
-        continue;
-      }
+      // 每个采样点的直接光都乘上可见性/透射率 RGB；二值模式为 0/1。
+      const glm::vec3 visibility =
+          lightTransmittance(scene, hit.position, Ng, light.position, settings,
+                             stats);
 
       const glm::vec3 f = evalDirectBRDF(mat, albedo, N, V, L);
       const glm::vec3 Li = light.intensity / dist2;  // 平方反比
-      color += mul(f, Li * NdotL);
+      color += mul(f, mul(Li, visibility)) * NdotL;
     }
   }
 
@@ -287,15 +415,14 @@ inline glm::vec3 shadeSurface(const Scene &scene, const Hit &hit,
           continue;
         }
 
-        if (settings.enableShadows &&
-            !lightVisible(scene, hit.position, Ng, y, stats)) {
-          continue;
-        }
+        // 面光源每个采样点也乘上透射率，保留原有软阴影。
+        const glm::vec3 visibility =
+            lightTransmittance(scene, hit.position, Ng, y, settings, stats);
 
         const glm::vec3 f = evalDirectBRDF(mat, albedo, N, V, L);
         // f · Le · cosx · cosLight · A / r²
         const float weight = NdotL * lightCos * area / dist2;
-        sum += mul(f, light.emission * weight);
+        sum += mul(f, mul(light.emission, visibility) * weight);
       }
 
       color += sum / static_cast<float>(sampleCount);
@@ -317,9 +444,13 @@ inline glm::vec3 shadeSurface(const Scene &scene, const Hit &hit,
 // ---------------------------------------------------------------------------
 
 // 前置声明：traceDielectric 内部会递归调用 traceRay。
+// mediumSigmaA 是当前射线段所在介质的吸收系数（空气为 0）。调用者进入/离开
+// 玻璃时由 traceDielectric 传入；traceRay 会在命中前先乘上该段的
+// Beer–Lambert 透过率。primary 只由相机主射线传入。
 inline glm::vec3 traceRay(const Scene &scene, const Ray &ray, int depth,
                           const RenderSettings &settings, Rng &rng,
-                          TraceStats *stats, Hit *primary = nullptr);
+                          TraceStats *stats, Hit *primary = nullptr,
+                          const glm::vec3 &mediumSigmaA = glm::vec3(0.0f));
 
 // ---------------------------------------------------------------------------
 //  镜面反射
@@ -363,16 +494,17 @@ inline glm::vec3 traceMirror(const Scene &scene, const Hit &hit,
 //  2. 相对折射率相同（|eta−1| < 1e-4）：直透，不产生反射分量
 //     （方案第 6 步明确要求“两侧折射率相同则直透、反射权重为零”）。
 //  3. Snell：sin²θt = eta²(1−cos²θi)。若 >1 为全反射，只追踪反射。
-//  4. 否则用 Schlick 近似：
-//        F0 = ((eta−1)/(eta+1))²
-//        F  = F0 + (1−F0)(1−cosI)^5
+//  4. 否则用无偏振 Fresnel 公式计算 F（与阴影透射查询共用）：
 //     颜色 = F·反射 + (1−F)·折射。
 //  5. 偏移：
 //       反射射线起点 p + N·ε（反射在入射侧）；
 //       折射射线起点 p + T·ε（T 指向另一侧）。
+//  6. 吸收（步骤 14）：traceRay 携带当前介质吸收系数，自动对射线在介质内
+//     走过的每一段乘 exp(−sigmaA·d)。进入/离开界面时分清介质，反射留在
+//     介质内的新段也计长，界面反射损耗与体内吸收分开计算。
 //
-//  注意：这里不做 Beer–Lambert 吸收（材料 absorption 字段保留给扩展）；
-//  首版玻璃为无色透明，避免引入额外的路径长度估计。
+//  当前只支持空气中的单个实心介质球；假设 frontFace=true 表示从空气进入，
+//  frontFace=false 表示从该介质离开。
 // ---------------------------------------------------------------------------
 inline glm::vec3 traceDielectric(const Scene &scene, const Hit &hit,
                                  const Ray &ray, int depth,
@@ -384,6 +516,9 @@ inline glm::vec3 traceDielectric(const Scene &scene, const Hit &hit,
 
   const Material &mat = scene.materials[static_cast<size_t>(hit.material)];
   const float ior = (mat.ior > 1e-4f) ? mat.ior : 1.5f;
+  // 射线在玻璃内部的吸收系数（正反界面之间的段都由 traceRay 计长）。
+  const glm::vec3 insideSigmaA = mat.sigmaA;
+  const glm::vec3 airSigmaA(0.0f);
 
   // N 永远指向入射侧。
   const glm::vec3 N = hit.frontFace ? hit.geometricNormal
@@ -403,7 +538,10 @@ inline glm::vec3 traceDielectric(const Scene &scene, const Hit &hit,
     }
     // 方向不变，起点挪到界面的另一侧（p − N·ε）。
     const Ray transmitted(hit.position - N * kRayOffset, ray.dir);
-    return traceRay(scene, transmitted, depth + 1, settings, rng, stats);
+    // 折射率相同但 sigmaA 非零时仍要按介质计长；从空气进入玻璃后是内部介质。
+    const glm::vec3 nextSigmaA = hit.frontFace ? insideSigmaA : airSigmaA;
+    return traceRay(scene, transmitted, depth + 1, settings, rng, stats,
+                    nullptr, nextSigmaA);
   }
 
   glm::vec3 T(0.0f);
@@ -417,17 +555,16 @@ inline glm::vec3 traceDielectric(const Scene &scene, const Hit &hit,
     if (stats) {
       stats->reflectionRays += 1;
     }
+    // 全反射只可能发生在介质内部，反射后的新段继续留在玻璃中并计吸收。
     return traceRay(scene, Ray(hit.position + N * kRayOffset, R), depth + 1,
-                    settings, rng, stats);
+                    settings, rng, stats, nullptr,
+                    hit.frontFace ? airSigmaA : insideSigmaA);
   }
 
   // -----------------------------------------------------------------------
-  //  反射 + 折射，Schlick Fresnel 加权
+  //  反射 + 折射，无偏振 Fresnel 加权
   // -----------------------------------------------------------------------
-  const float f0 = fresnelF0FromIor(eta);
-  const float c = 1.0f - cosI;
-  const float c5 = c * c * c * c * c;
-  const float fresnel = glm::clamp(f0 + (1.0f - f0) * c5, 0.0f, 1.0f);
+  const float fresnel = fresnelDielectric(cosI, eta);
 
   const glm::vec3 R = reflect(ray.dir, N);
   const Ray reflectionRay(hit.position + N * kRayOffset, R);
@@ -438,10 +575,19 @@ inline glm::vec3 traceDielectric(const Scene &scene, const Hit &hit,
     stats->refractionRays += 1;
   }
 
+  // 进入玻璃（frontFace=true）：反射留在空气，折射进入玻璃；
+  // 离开玻璃（frontFace=false）：反射留在玻璃，折射回到空气。
+  const glm::vec3 reflectionSigmaA =
+      hit.frontFace ? airSigmaA : insideSigmaA;
+  const glm::vec3 refractionSigmaA =
+      hit.frontFace ? insideSigmaA : airSigmaA;
+
   const glm::vec3 reflected =
-      traceRay(scene, reflectionRay, depth + 1, settings, rng, stats);
+      traceRay(scene, reflectionRay, depth + 1, settings, rng, stats, nullptr,
+               reflectionSigmaA);
   const glm::vec3 refracted =
-      traceRay(scene, refractionRay, depth + 1, settings, rng, stats);
+      traceRay(scene, refractionRay, depth + 1, settings, rng, stats, nullptr,
+               refractionSigmaA);
 
   return reflected * fresnel + refracted * (1.0f - fresnel);
 }
@@ -451,10 +597,17 @@ inline glm::vec3 traceDielectric(const Scene &scene, const Hit &hit,
 // ---------------------------------------------------------------------------
 inline glm::vec3 traceRay(const Scene &scene, const Ray &ray, int depth,
                           const RenderSettings &settings, Rng &rng,
-                          TraceStats *stats, Hit *primary) {
+                          TraceStats *stats, Hit *primary,
+                          const glm::vec3 &mediumSigmaA) {
   Hit hit;
   if (!scene.closestHit(ray, hit, stats)) {
     if (primary) *primary = Hit();
+    // 射线在介质内没有再碰到边界时，可以认为在介质中走了无限远：
+    // 只要存在吸收，最终透过率就是 0。相机主射线从空气出发不受影响。
+    if (mediumSigmaA.x > 0.0f || mediumSigmaA.y > 0.0f ||
+        mediumSigmaA.z > 0.0f) {
+      return glm::vec3(0.0f);
+    }
     // 射线离开场景：查询 HDR 环境（步骤 8）；未启用时退回背景色。
     if (settings.enableEnvironment && scene.hasEnvironment) {
       return scene.environmentColor(ray.dir,
@@ -466,30 +619,49 @@ inline glm::vec3 traceRay(const Scene &scene, const Ray &ray, int depth,
   const Material &mat = scene.materials[static_cast<size_t>(hit.material)];
 
   if (primary) *primary = hit;
+
+  // 当前线段在介质内走过的距离：在分支之前统一吸收，界面损耗与体内吸收
+  // 互不重复。hit.t 已经是表面间的实际射线长度（归一化方向）。
+  // 空气中（sigmaA=0）跳过指数函数，避免给所有普通光线增加三次 exp。
+  glm::vec3 segmentTransmittance(1.0f);
+  if (mediumSigmaA.x > 0.0f || mediumSigmaA.y > 0.0f ||
+      mediumSigmaA.z > 0.0f) {
+    segmentTransmittance = beerLambertTransmittance(mediumSigmaA, hit.t);
+  }
+
+  glm::vec3 result(0.0f);
   switch (mat.type) {
     case MaterialType::Emissive:
       // 自发光表面：直接返回 emission；不参与阴影/递归。
-      return mat.emission;
+      result = mat.emission;
+      break;
 
     case MaterialType::Mirror:
       // 关闭镜面时给一个很暗的占位色，方便做“开/关”对照图。
       if (!settings.enableMirror) {
-        return mat.albedo * 0.02f;
+        result = mat.albedo * 0.02f;
+      } else {
+        result = traceMirror(scene, hit, ray, depth, settings, rng, stats);
       }
-      return traceMirror(scene, hit, ray, depth, settings, rng, stats);
+      break;
 
     case MaterialType::Dielectric:
       // 关闭玻璃时用背景色占位，直通对照使用 IOR=1。
       if (!settings.enableGlass) {
-        return scene.background;
+        result = scene.background;
+      } else {
+        result = traceDielectric(scene, hit, ray, depth, settings, rng, stats);
       }
-      return traceDielectric(scene, hit, ray, depth, settings, rng, stats);
+      break;
 
     case MaterialType::Lambert:
     case MaterialType::Metal:
     default:
-      return shadeSurface(scene, hit, ray, settings, rng, stats);
+      result = shadeSurface(scene, hit, ray, settings, rng, stats);
+      break;
   }
+
+  return mul(segmentTransmittance, result);
 }
 
 // ---------------------------------------------------------------------------

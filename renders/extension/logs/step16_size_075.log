@@ -1,0 +1,7 @@
+﻿area light scaled x0.750: area=1.980 Le=(303.03 260.61 212.12) Le*A=(600.00 516.00 420.00)
+main_light=area power=600.00 area=1.9800 Le=(303.030 260.606 212.121) Le*A=(600.000 516.000 420.000) exposure=1.000
+scene=night-chart-room size=640x360 spp=2 scene_prims=39899 threads=4
+time=2829.1 ms  camera_rays=460800  shadow_rays=2194408
+reflect_rays=259159  refract_rays=232379
+primitive_tests=126459399  aabb_tests=554869663  hits=1259328
+backend=bvh  bvh_nodes=16383  bvh_build_ms=8.71

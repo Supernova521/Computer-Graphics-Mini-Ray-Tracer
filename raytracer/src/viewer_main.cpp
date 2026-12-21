@@ -242,9 +242,18 @@ class Viewer {
   bool useBvh_ = true;
   bool useArea_ = true;
   float ior_ = 1.5f;
+  // 四类黄铜部件分别使用自己的粗糙度（步骤 15）。
   float ringRoughness_ = 0.30f;
+  float innerRingRoughness_ = 0.12f;
+  float baseRoughness_ = 0.55f;
+  float mirrorFrameRoughness_ = 0.30f;
   float envRotation_ = 0.0f;
   float lightScale_ = 1.0f;
+  float lightPowerScale_ = 1.0f;
+  // 与离线 CLI 共用 nightLightingPreset() 的灯光组合。
+  int lightPresetIndex_ = 0;
+  bool useGlassShadow_ = true;
+  int glassTintIndex_ = 0;
 
   // ---- 交互 ----
   bool rotating_ = false;
@@ -350,8 +359,16 @@ bool Viewer::initialize() {
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA,
                GL_UNSIGNED_BYTE, placeholder);
 
-  // 场景。
-  setup_ = rt::makeNightScene(1.5f, 0.30f);
+  // 场景：材质粗糙度与灯光都来自共享预设；默认 final 灯光。
+  rt::NightBrassRoughness brass;
+  brass.outerRing = ringRoughness_;
+  brass.innerRing = innerRingRoughness_;
+  brass.base = baseRoughness_;
+  brass.mirrorFrame = mirrorFrameRoughness_;
+  setup_ = rt::makeNightScene(1.5f, brass,
+                              rt::nightLightingPreset("final"),
+                              rt::glassTintSigmaA(rt::GlassTint::Clear));
+  exposure_ = setup_.recommendedExposure;
 
   // 环境。
   std::string envError;
@@ -359,8 +376,9 @@ bool Viewer::initialize() {
     envLoaded_ = true;
     setup_.scene.environment = env_;
     setup_.scene.hasEnvironment = true;
-    setup_.scene.environmentIntensity = 0.75f;
-    std::printf("environment loaded: %dx%d\n", env_.width, env_.height);
+    // 强度由 NightLightingPreset 提供，离线与展台共用。
+    std::printf("environment loaded: %dx%d intensity=%.2f\n", env_.width,
+                env_.height, setup_.scene.environmentIntensity);
   } else {
     std::fprintf(stderr, "warning: %s\n", envError.c_str());
   }
@@ -371,6 +389,7 @@ bool Viewer::initialize() {
   areaCenter_ = setup_.scene.areaLight.center();
   areaPower_ = setup_.scene.areaLightPower;
   areaColor_ = setup_.scene.areaLightColor;
+  lightPowerScale_ = 1.0f;
 
   // 灯光/材质/BVH。
   applySceneParameters();
@@ -426,8 +445,15 @@ void Viewer::applySceneParameters() {
   for (rt::Material &m : setup_.scene.materials) {
     if (m.name == "glass-sphere") {
       m.ior = ior_;
-    } else if (m.name == "ring-brass") {
+      m.sigmaA = rt::glassTintSigmaA(static_cast<rt::GlassTint>(glassTintIndex_));
+    } else if (m.name == "outer-ring-brass") {
       m.roughness = ringRoughness_;
+    } else if (m.name == "inner-ring-brass") {
+      m.roughness = innerRingRoughness_;
+    } else if (m.name == "base-brass") {
+      m.roughness = baseRoughness_;
+    } else if (m.name == "mirror-frame-brass") {
+      m.roughness = mirrorFrameRoughness_;
     }
   }
 
@@ -439,18 +465,43 @@ void Viewer::applySceneParameters() {
   settings_.enableEnvironment = envLoaded_;
   settings_.envRotationDeg = envRotation_;
   settings_.maxDepth = 6;
+  settings_.shadowMode = useGlassShadow_ ? rt::ShadowMode::Transmissive
+                                         : rt::ShadowMode::Binary;
   const unsigned cores = std::thread::hardware_concurrency();
   settings_.threads = cores == 0 ? 4 : static_cast<int>(cores);
   settings_.seed = 2026;
   settings_.stratifyLight = true;
   settings_.progressiveJitter = true;
 
-  // 面光源模式下关闭同位置主点光；点光模式则启用。
-  setup_.scene.areaLight.enabled = useArea_;
+  // 灯光组合预设决定哪些补光组参与；主灯始终只启用面光或点光之一。
+  const std::vector<std::string> names = rt::nightLightingPresetNames();
+  if (lightPresetIndex_ < 0 ||
+      lightPresetIndex_ >= static_cast<int>(names.size())) {
+    lightPresetIndex_ = 0;
+  }
+  const rt::NightLightingPreset preset =
+      rt::nightLightingPreset(names[static_cast<size_t>(lightPresetIndex_)]);
+  setup_.scene.mainLightPresent = preset.mainEnabled;
+  setup_.scene.areaLight.enabled = preset.mainEnabled && useArea_;
   if (setup_.scene.mainPointLightIndex >= 0) {
     setup_.scene.pointLights[static_cast<size_t>(
                                  setup_.scene.mainPointLightIndex)]
-        .enabled = !useArea_;
+        .enabled = preset.mainEnabled && !useArea_;
+  }
+  if (setup_.scene.fillPointLightIndex >= 0) {
+    setup_.scene.pointLights[static_cast<size_t>(
+                                 setup_.scene.fillPointLightIndex)]
+        .enabled = preset.fillEnabled;
+  }
+  if (setup_.scene.beaconFillPointLightIndex >= 0) {
+    setup_.scene.pointLights[static_cast<size_t>(
+                                 setup_.scene.beaconFillPointLightIndex)]
+        .enabled = preset.beaconFillEnabled;
+  }
+  if (setup_.scene.backFillPointLightIndex >= 0) {
+    setup_.scene.pointLights[static_cast<size_t>(
+                                 setup_.scene.backFillPointLightIndex)]
+        .enabled = preset.backFillEnabled;
   }
 
   setup_.scene.useBvh = useBvh_ && setup_.scene.bvh.valid();
@@ -462,7 +513,14 @@ void Viewer::applyLightSize() {
   light.edgeU = areaBaseU_ * lightScale_;
   light.edgeV = areaBaseV_ * lightScale_;
   light.corner = areaCenter_ - 0.5f * (light.edgeU + light.edgeV);
-  light.setTotalPower(areaPower_, areaColor_);
+  const float power = areaPower_ * lightPowerScale_;
+  light.setTotalPower(power, areaColor_);
+  setup_.scene.areaLightPower = power;
+  if (setup_.scene.mainPointLightIndex >= 0) {
+    setup_.scene.pointLights[static_cast<size_t>(
+                                 setup_.scene.mainPointLightIndex)]
+        .intensity = areaColor_ * power;
+  }
 }
 
 void Viewer::buildBvh(bool enable) {
@@ -742,14 +800,56 @@ void Viewer::drawUI() {
     bool changed = false;
     changed |= ImGui::Checkbox("Mirror", &useMirror_);
     changed |= ImGui::SliderFloat("IOR", &ior_, 1.0f, 2.0f, "%.2f");
-    changed |= ImGui::SliderFloat("Ring roughness", &ringRoughness_, 0.05f,
+    {
+      const char *tintNames[] = {"Glass: clear", "Glass: blue", "Glass: amber"};
+      if (ImGui::Combo("Glass tint", &glassTintIndex_, tintNames, 3)) {
+        changed = true;
+      }
+    }
+    changed |= ImGui::Checkbox("Transmissive shadow", &useGlassShadow_);
+
+    // 黄铜四部件分别调粗糙度（0.12 / 0.30 / 0.55 为已校准档位）。
+    changed |= ImGui::SliderFloat("Outer ring rough", &ringRoughness_, 0.05f,
                                   0.80f, "%.2f");
+    changed |= ImGui::SliderFloat("Inner ring rough", &innerRingRoughness_,
+                                  0.05f, 0.80f, "%.2f");
+    changed |= ImGui::SliderFloat("Base rough", &baseRoughness_, 0.05f, 0.80f,
+                                  "%.2f");
+    changed |= ImGui::SliderFloat("Frame rough", &mirrorFrameRoughness_,
+                                  0.05f, 0.80f, "%.2f");
 
     ImGui::Spacing();
     ImGui::TextUnformatted("Lighting");
-    changed |= ImGui::Checkbox("Area light", &useArea_);
+    {
+      // 灯光组合与离线 --light-preset 共用同一组预设。
+      const std::vector<std::string> presetNames =
+          rt::nightLightingPresetNames();
+      if (lightPresetIndex_ < 0 ||
+          lightPresetIndex_ >= static_cast<int>(presetNames.size())) {
+        lightPresetIndex_ = 0;
+      }
+      if (ImGui::BeginCombo("Light preset",
+                            presetNames[static_cast<size_t>(lightPresetIndex_)]
+                                .c_str())) {
+        for (int i = 0; i < static_cast<int>(presetNames.size()); ++i) {
+          const bool selected = (i == lightPresetIndex_);
+          if (ImGui::Selectable(presetNames[static_cast<size_t>(i)].c_str(),
+                                selected)) {
+            lightPresetIndex_ = i;
+            changed = true;
+          }
+          if (selected) {
+            ImGui::SetItemDefaultFocus();
+          }
+        }
+        ImGui::EndCombo();
+      }
+    }
+    changed |= ImGui::Checkbox("Main as area light", &useArea_);
     changed |= ImGui::SliderFloat("Light size", &lightScale_, 0.4f, 2.5f,
                                   "%.2f x");
+    changed |= ImGui::SliderFloat("Light power", &lightPowerScale_, 0.25f,
+                                  2.0f, "%.2f x");
     changed |= ImGui::SliderInt("Light samples M", &areaSamples_, 1, 32);
     changed |= ImGui::SliderFloat("Env rotation", &envRotation_, -180.0f,
                                   180.0f, "%.0f deg");
@@ -814,6 +914,15 @@ void Viewer::drawUI() {
     ImGui::Text("UI FPS: %.1f", io.Framerate);
     ImGui::Text("Render: %s", backgroundPassPending_ ? "working" : "ready");
     ImGui::Text("Backend: %s", useBvh_ ? "BVH" : "brute force");
+    ImGui::Text("Shadow: %s", useGlassShadow_ ? "transmissive" : "binary");
+    {
+      const std::vector<std::string> names = rt::nightLightingPresetNames();
+      if (lightPresetIndex_ >= 0 &&
+          lightPresetIndex_ < static_cast<int>(names.size())) {
+        ImGui::Text("Light preset: %s",
+                    names[static_cast<size_t>(lightPresetIndex_)].c_str());
+      }
+    }
   }
   ImGui::EndChild();
 

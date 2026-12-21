@@ -32,6 +32,9 @@ struct SceneSetup {
   // 该场景推荐的阴影开关。玻璃场景默认关闭阴影，避免“实心球把背板
   // 整片挡黑”干扰对折射图案的观察；命令行 --shadows 可覆盖。
   bool enableShadows = true;
+  // 场景建议的线性曝光。命令行显式 --exposure 或展台滑块可覆盖；
+  // 未指定时默认 1.0，星图室与灯光预设共用同一个值。
+  float recommendedExposure = 1.0f;
 };
 
 // ---------------------------------------------------------------------------
@@ -407,6 +410,57 @@ inline SceneSetup makeGlassScene(float ior = 1.5f) {
 }
 
 // ---------------------------------------------------------------------------
+//  步骤 13/14：透射阴影隔离实验
+// ---------------------------------------------------------------------------
+//  构图：
+//    * 白色漫反射平面 y=0（4×4 格大小），承接球的透射影；
+//    * 无色/有色实心玻璃球心 (0,1.05,0)、半径 0.75；
+//    * 一盏点光源 (2.4,3.4,2.2)，开启阴影；
+//    * 相机 (0.4,2.45,4.7) 看向球心，垂直视场 36°。
+//  includeSphere=false 时真正不把球加入 Scene，用作“移除几何体”的对照；
+//  不能只关 enableGlass。ior=1 且 sigmaA=0 时，阴影透射率恒为 1。
+// ---------------------------------------------------------------------------
+inline SceneSetup makeTransmissionShadowScene(
+    float ior = 1.5f, bool includeSphere = true,
+    const glm::vec3 &sigmaA = glm::vec3(0.0f)) {
+  SceneSetup setup;
+  Scene &scene = setup.scene;
+  scene.name = includeSphere ? "step13-transmission-shadow"
+                             : "step13-transmission-shadow-no-sphere";
+  scene.background = glm::vec3(0.004f, 0.006f, 0.010f);
+
+  // 白色平面：法线 +Y（绕序与步骤 4 地面一致）。
+  const int planeMat = scene.addMaterial(
+      makeLambert(glm::vec3(0.84f, 0.84f, 0.82f), "white-table"));
+  const float half = 4.2f;
+  scene.addQuad(glm::vec3(-half, 0.0f, -half),
+                glm::vec3(-half, 0.0f, half),
+                glm::vec3(half, 0.0f, half),
+                glm::vec3(half, 0.0f, -half), planeMat);
+
+  // 玻璃球：真正按 includeSphere 决定是否加入图元数组。
+  if (includeSphere) {
+    const int glassMat = scene.addMaterial(
+        makeDielectric(ior, "glass-sphere", sigmaA));
+    scene.addSphere(glm::vec3(0.0f, 1.05f, 0.0f), 0.75f, glassMat);
+  }
+
+  // 点光：把球影投到左后方，便于同时看到球和影子。
+  PointLight light;
+  light.position = glm::vec3(2.4f, 3.4f, 2.2f);
+  light.intensity = glm::vec3(70.0f);
+  scene.pointLights.push_back(light);
+
+  // 不加环境光，阴影里只留下透射的直射光，便于数值比较。
+  scene.ambientEnabled = false;
+  setup.enableShadows = true;
+
+  setup.camera = Camera::lookAt(glm::vec3(0.4f, 2.45f, 4.7f),
+                                glm::vec3(0.0f, 1.05f, 0.0f), 36.0f);
+  return setup;
+}
+
+// ---------------------------------------------------------------------------
 //  步骤 9：GGX 金属铜环
 // ---------------------------------------------------------------------------
 //  黄铜圆环（三角网格）放在深色背板前，点光源从左上前方照来。
@@ -417,10 +471,10 @@ inline SceneSetup makeGlassScene(float ior = 1.5f) {
 //  材质使用 makeMetal(kBrassF0, roughness)，直接光由 evalDirectBRDF 的
 //  D·G·F/(4NdotV·NdotL) 计算。
 // ---------------------------------------------------------------------------
-inline SceneSetup makeMetalScene(float roughness) {
+inline SceneSetup makeMetalScene(float roughness, bool legacyBrass = false) {
   SceneSetup setup;
   Scene &scene = setup.scene;
-  scene.name = "step9-metal";
+  scene.name = legacyBrass ? "step15-metal-legacy" : "step9-metal";
   scene.background = glm::vec3(0.008f, 0.012f, 0.022f);
 
   // 背板：低亮度深蓝，突出铜环高光。
@@ -433,8 +487,14 @@ inline SceneSetup makeMetalScene(float roughness) {
 
   // 黄铜圆环：R=1.0、r=0.18，绕 X 轴倾斜 -18°，让高光落在正面可见的位置。
   const TriangleMesh torus = makeTorusMesh(1.0f, 0.18f, 160, 56);
-  const int brassMat =
-      scene.addMaterial(makeMetal(kBrassF0, roughness, "brass-ring"));
+  Material brass = makeMetal(kBrassF0, roughness, "brass-ring");
+  if (legacyBrass) {
+    // 步骤 15 的旧参数对照：步骤 12 星图室曾用 metallic=0、
+    // specularScale=0.12 的黄铜环。保留它用于同色同灯比较。
+    brass.metallic = 0.0f;
+    brass.specularScale = 0.12f;
+  }
+  const int brassMat = scene.addMaterial(brass);
   glm::mat4 model(1.0f);
   model = glm::translate(model, glm::vec3(0.0f, 1.35f, 0.0f));
   model = glm::rotate(model, glm::radians(-18.0f), glm::vec3(1.0f, 0.0f, 0.0f));

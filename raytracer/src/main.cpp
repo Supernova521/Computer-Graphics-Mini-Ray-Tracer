@@ -48,7 +48,7 @@ void printUsage() {
       "  raytracer envprobe --env <hdr>\n"
       "  raytracer envdump  --env <hdr> --out <ppm>\n"
       "options:\n"
-      "  --scene <direction|sphere|checker|hand|shadow|mirror|glass|metal|area|envsphere|handarray|night>\n"
+      "  --scene <direction|sphere|checker|hand|shadow|mirror|glass|glassshadow|metal|area|envsphere|handarray|night>\n"
       "                                             scene (default: sphere)\n"
       "  --out <file.ppm>                          output PPM\n"
       "  --pfm <file.pfm>                          optional linear PFM\n"
@@ -59,16 +59,25 @@ void printUsage() {
       "  --debug <none|dir|normal|depth|id>        debug view\n"
       "  --exposure <float>                        linear exposure\n"
       "  --shadows <0|1>                           enable shadow rays\n"
+      "  --shadow-mode <binary|transmissive>       glass shadow: binary or straight-line transmission\n"
+      "  --glass-tint <clear|blue|amber>           dielectric absorption preset (glassshadow/night)\n"
+      "  --no-sphere                               really omit the glass sphere (glassshadow control)\n"
       "  --mirror <0|1> --glass <0|1>              enable mirror / glass recursion\n"
       "  --bvh <0|1>                               use BVH backend\n"
       "  --leaf <int>                              BVH leaf size (default 6)\n"
       "  --depth <int>                             max recursion depth\n"
-      "  --ior <float>                             glass IOR (glass scene)\n"
-      "  --roughness <float>                       metal roughness (metal scene)\n"
+      "  --ior <float>                             glass IOR (glass/glassshadow/night)\n"
+      "  --roughness <float>                       metal roughness / night outer-ring roughness\n"
+      "  --inner-roughness <float>                 night inner-ring brass roughness\n"
+      "  --base-roughness <float>                  night base brass roughness\n"
+      "  --frame-roughness <float>                 night mirror-frame brass roughness\n"
+      "  --brass-legacy <0|1>                      old brass params in metal scene\n"
       "  --area <0|1>                              enable rectangular area light\n"
       "  --area-samples <int>                      light samples per shading point\n"
       "  --light-size <float>                      scale area light (same total power)\n"
       "  --power <float>                           scale main light total power\n"
+      "  --light-preset <final|main|main-fill|fill|beacon|back>\n"
+      "                                             shared night lighting preset\n"
       "  --point <0|1>                             enable/disable point lights\n"
       "  --light-x <float>                         point light x (shadow scene)\n"
       "  --lamp-x <float> --lamp-y <float> --lamp-z <float>\n"
@@ -116,6 +125,25 @@ float getFloat(int argc, char **argv, const char *name, float fallback) {
 int getInt(int argc, char **argv, const char *name, int fallback) {
   const std::string s = getArg(argc, argv, name);
   return s.empty() ? fallback : std::atoi(s.c_str());
+}
+
+// 解析玻璃颜色预设。
+rt::GlassTint parseGlassTint(const std::string &s) {
+  if (s == "blue" || s == "light-blue" || s == "lightblue") {
+    return rt::GlassTint::LightBlue;
+  }
+  if (s == "amber") {
+    return rt::GlassTint::Amber;
+  }
+  return rt::GlassTint::Clear;
+}
+
+// 解析阴影模式；未知值保持默认透射模式。
+rt::ShadowMode parseShadowMode(const std::string &s) {
+  if (s == "binary" || s == "hard" || s == "0") {
+    return rt::ShadowMode::Binary;
+  }
+  return rt::ShadowMode::Transmissive;
 }
 
 // 把字符串调试模式转成枚举。
@@ -322,12 +350,18 @@ int main(int argc, char **argv) {
   settings.seed = static_cast<uint64_t>(
       std::strtoull(getArg(argc, argv, "--seed", "1").c_str(), nullptr, 10));
   settings.threads = getInt(argc, argv, "--threads", 1);
+  const bool exposureSpecified = !getArg(argc, argv, "--exposure").empty();
   settings.exposure = getFloat(argc, argv, "--exposure", 1.0f);
   // -1 表示命令行没有显式指定，稍后采用场景推荐值（例如玻璃场景关阴影）。
   const int shadowsArg = getInt(argc, argv, "--shadows", -1);
   settings.maxDepth = std::max(0, getInt(argc, argv, "--depth", 6));
   settings.enableMirror = getInt(argc, argv, "--mirror", 1) != 0;
   settings.enableGlass = getInt(argc, argv, "--glass", 1) != 0;
+  settings.shadowMode =
+      parseShadowMode(getArg(argc, argv, "--shadow-mode", "transmissive"));
+  const std::string tintArg = getArg(argc, argv, "--glass-tint", "");
+  const bool tintSpecified = !tintArg.empty();
+  const rt::GlassTint tint = parseGlassTint(tintArg);
   settings.enableAreaLight = getInt(argc, argv, "--area", 0) != 0;
   settings.areaLightSamples = std::max(1, getInt(argc, argv, "--area-samples", 4));
   const int pointArg = getInt(argc, argv, "--point", -1);
@@ -365,8 +399,16 @@ int main(int argc, char **argv) {
                                 getFloat(argc, argv, "--lamp-y", 1.6f));
   } else if (sceneName == "glass") {
     setup = rt::makeGlassScene(getFloat(argc, argv, "--ior", 1.5f));
+  } else if (sceneName == "glassshadow") {
+    // 真正移除球体的对照组：--no-sphere 不向 Scene 加入任何玻璃图元。
+    const bool includeSphere = !hasFlag(argc, argv, "--no-sphere");
+    const glm::vec3 sigmaA =
+        tintSpecified ? rt::glassTintSigmaA(tint) : glm::vec3(0.0f);
+    setup = rt::makeTransmissionShadowScene(
+        getFloat(argc, argv, "--ior", 1.5f), includeSphere, sigmaA);
   } else if (sceneName == "metal") {
-    setup = rt::makeMetalScene(getFloat(argc, argv, "--roughness", 0.35f));
+    setup = rt::makeMetalScene(getFloat(argc, argv, "--roughness", 0.35f),
+                               getInt(argc, argv, "--brass-legacy", 0) != 0);
   } else if (sceneName == "area") {
     setup = rt::makeAreaScene(getFloat(argc, argv, "--roughness", 0.35f));
   } else if (sceneName == "hand") {
@@ -388,8 +430,20 @@ int main(int argc, char **argv) {
     const int hands = getInt(argc, argv, "--hands", 1);
     setup = rt::makeHandArrayScene(mesh, hands);
   } else if (sceneName == "night") {
-    setup = rt::makeNightScene(getFloat(argc, argv, "--ior", 1.5f),
-                               getFloat(argc, argv, "--roughness", 0.30f));
+    rt::NightBrassRoughness brass;
+    // 保留旧参数 --roughness 作为外环粗糙度；其余部件有各自默认值。
+    brass.outerRing = getFloat(argc, argv, "--roughness", brass.outerRing);
+    brass.innerRing =
+        getFloat(argc, argv, "--inner-roughness", brass.innerRing);
+    brass.base = getFloat(argc, argv, "--base-roughness", brass.base);
+    brass.mirrorFrame =
+        getFloat(argc, argv, "--frame-roughness", brass.mirrorFrame);
+    const rt::NightLightingPreset lighting =
+        rt::nightLightingPreset(getArg(argc, argv, "--light-preset", "final"));
+    const glm::vec3 sigmaA =
+        tintSpecified ? rt::glassTintSigmaA(tint) : glm::vec3(0.0f);
+    setup = rt::makeNightScene(getFloat(argc, argv, "--ior", 1.5f), brass,
+                               lighting, sigmaA);
   } else {
     std::fprintf(stderr, "unknown scene: %s\n", sceneName.c_str());
     return 2;
@@ -401,8 +455,10 @@ int main(int argc, char **argv) {
     std::string envError;
     if (setup.scene.environment.load(envPath, envError)) {
       setup.scene.hasEnvironment = true;
+      // 夜景场景把环境强度放进灯光预设；其他场景默认 1.0。
       setup.scene.environmentIntensity =
-          getFloat(argc, argv, "--env-intensity", 1.0f);
+          getFloat(argc, argv, "--env-intensity",
+                   setup.scene.environmentIntensity);
       settings.enableEnvironment = true;
       settings.envRotationDeg = getFloat(argc, argv, "--env-rotation", 0.0f);
       std::printf("environment: %s (%dx%d)\n", envPath.c_str(),
@@ -414,9 +470,15 @@ int main(int argc, char **argv) {
     }
   }
 
+  // 场景推荐的曝光只在命令行未显式指定时采用（与展台共用预设）。
+  if (!exposureSpecified) {
+    settings.exposure = setup.recommendedExposure;
+  }
+
   // 主灯总功率缩放（调试曝光/金色高光用）。
   const float powerScale = getFloat(argc, argv, "--power", 1.0f);
-  if (setup.scene.useAreaLight && std::fabs(powerScale - 1.0f) > 1e-6f) {
+  if (setup.scene.mainLightPresent && setup.scene.useAreaLight &&
+      std::fabs(powerScale - 1.0f) > 1e-6f) {
     setup.scene.areaLightPower *= powerScale;
     setup.scene.areaLight.setTotalPower(setup.scene.areaLightPower,
                                         setup.scene.areaLightColor);
@@ -430,15 +492,18 @@ int main(int argc, char **argv) {
 
   // 面光源尺寸缩放：保持总功率不变，Le 随面积反比调整。
   const float lightScale = getFloat(argc, argv, "--light-size", 1.0f);
-  if (setup.scene.useAreaLight && std::fabs(lightScale - 1.0f) > 1e-6f) {
+  if (setup.scene.mainLightPresent && setup.scene.useAreaLight &&
+      std::fabs(lightScale - 1.0f) > 1e-6f) {
     rt::RectLight &L = setup.scene.areaLight;
     const glm::vec3 c = L.center();
     L.edgeU *= lightScale;
     L.edgeV *= lightScale;
     L.corner = c - 0.5f * (L.edgeU + L.edgeV);
     L.setTotalPower(setup.scene.areaLightPower, setup.scene.areaLightColor);
-    std::printf("area light scaled x%.3f: area=%.3f Le=(%.2f %.2f %.2f)\n",
-                lightScale, L.area(), L.emission.x, L.emission.y, L.emission.z);
+    std::printf("area light scaled x%.3f: area=%.3f Le=(%.2f %.2f %.2f) "
+                "Le*A=(%.2f %.2f %.2f)\n",
+                lightScale, L.area(), L.emission.x, L.emission.y, L.emission.z,
+                L.totalPower().x, L.totalPower().y, L.totalPower().z);
   }
 
   // 点光开关：显式 --point 优先；否则默认保留所有点光。
@@ -450,11 +515,26 @@ int main(int argc, char **argv) {
     settings.enablePointLights = true;
   }
 
-  // 夜航星图室/面光源场景的“主灯点光对照”：仅在关闭面光源时启用同位置点光。
+  // 只启用一种主灯：预设允许主灯时，--area 1 开面光、关主点光；
+  // --area 0 则关面光、按 --point 决定是否开同位置主点光。
+  // fill/beacon/back 预设中 mainLightPresent=false，两种主灯都不启用。
+  setup.scene.areaLight.enabled =
+      setup.scene.mainLightPresent && settings.enableAreaLight;
   if (setup.scene.mainPointLightIndex >= 0) {
     const size_t idx = static_cast<size_t>(setup.scene.mainPointLightIndex);
     setup.scene.pointLights[idx].enabled =
-        (!settings.enableAreaLight && settings.enablePointLights);
+        setup.scene.mainLightPresent && !settings.enableAreaLight &&
+        settings.enablePointLights;
+  }
+
+  if (setup.scene.useAreaLight) {
+    const rt::RectLight &L = setup.scene.areaLight;
+    std::printf("main_light=%s power=%.2f area=%.4f Le=(%.3f %.3f %.3f) "
+                "Le*A=(%.3f %.3f %.3f) exposure=%.3f\n",
+                settings.enableAreaLight ? "area" : "point",
+                setup.scene.areaLightPower, L.area(), L.emission.x,
+                L.emission.y, L.emission.z, L.totalPower().x,
+                L.totalPower().y, L.totalPower().z, settings.exposure);
   }
 
   // 调试视图（方向/法线/深度/图元号）本身已经是 [0,1] 的显示值，

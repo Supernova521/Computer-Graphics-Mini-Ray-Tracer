@@ -1,0 +1,7 @@
+﻿environment: C:\Users\26654\Desktop\C++\copmuter_graphics\project\raytracer\assets\studio_small_01_1k.hdr (1024x512)
+main_light=area power=600.00 area=3.5200 Le=(170.455 146.591 119.318) Le*A=(600.000 516.000 420.000) exposure=1.000
+scene=night-chart-room size=800x450 spp=2 scene_prims=39899 threads=4
+time=7760.0 ms  camera_rays=720000  shadow_rays=6065828
+reflect_rays=405224  refract_rays=363421
+primitive_tests=314110856  aabb_tests=1372492834  hits=2702084
+backend=bvh  bvh_nodes=16383  bvh_build_ms=10.39
