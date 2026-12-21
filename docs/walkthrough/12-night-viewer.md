@@ -42,7 +42,8 @@
 | [renderInteractiveFrame（viewer_main.cpp L478）](../../raytracer/src/viewer_main.cpp#L478)、[launchBackgroundPass（viewer_main.cpp L498）](../../raytracer/src/viewer_main.cpp#L498)、[collectBackgroundPass（viewer_main.cpp L538）](../../raytracer/src/viewer_main.cpp#L538) | 每帧只轮询后台 pass 是否完成；完成后才在 UI 线程合并累积和上传纹理。后台任务捕获相机、采样设置和当前 generation；相机改变后旧结果不合入新图。预览使用 M=2，机位稳定时最多累积 4 spp；完整分辨率使用面板的 spp/M。 |
 | [updateTexture（viewer_main.cpp L564）](../../raytracer/src/viewer_main.cpp#L564) | 每像素取 `accum_/samples_`，再曝光、ACES、sRGB、8 位量化并上传 RGBA8。纹理过滤使用 GL_LINEAR，缩放显示时插值相邻像素。 |
 | [run（viewer_main.cpp L720）](../../raytracer/src/viewer_main.cpp#L720) | 每帧轮询系统事件并构建 ImGui 界面；普通模式不等待后台光追，smoke 模式可选择同步验收或 `--async-smoke` 后台路径。交换缓冲显示，smoke 在退出前用 `glReadPixels` 读取画面。 |
-| [saveScreenshot（viewer_main.cpp L434）](../../raytracer/src/viewer_main.cpp#L434)、[shutdown（viewer_main.cpp L675）](../../raytracer/src/viewer_main.cpp#L675) | 保存按钮把 CPU 累加图均值写成 PPM，画面只包括渲染图；smoke 的窗口读回还含面板，写盘时反转行序。退出时依次删除 GL 纹理、释放 ImGui 后端和上下文、销毁窗口并终止 GLFW。 |
+| [saveScreenshot、writeScreenshotPair、timestampedScreenshotPath](../../raytracer/src/viewer_main.cpp) | 按钮把当前显示分支的 RGBA8 转成 RGB，smoke 则从完整窗口读回并翻成自上而下的 RGB；共用同一套函数配对写出 PPM 和 PNG。按钮使用时间戳，命令行保留指定路径或默认固定文件名。 |
+| [shutdown](../../raytracer/src/viewer_main.cpp) | 请求取消并等待后台任务结束，再依次删除 GL 纹理、释放 ImGui 后端和上下文、销毁窗口并终止 GLFW。 |
 
 ### 哪些地方可以联系到以前的 OpenGL 作业
 
@@ -51,6 +52,25 @@ OpenGL 负责纹理显示和界面，CPU 后台执行光追。拖动预览宽度
 ### 清晰度与显示选项
 
 默认窗口的图像区域为 992×558。Balanced 和 Clean 均以此为 100% 分辨率，分别使用 12 spp、M=4 和 32 spp、M=8。Fast 降到 40%。展台使用随机平移的 R2 子像素序列。Denoise 切换显示分支，开启时先按每个样本的 RGB 峰值压缩高光，再对显示图抑制孤立亮点和双边滤波。此处理会改变真实高光的亮度。关闭后显示原始线性累积的色调映射结果。保存截图使用当前显示分支。
+
+### 截图格式与文件命名
+
+交互式 **Save screenshot** 只保存当前渲染图；smoke 保存含面板的完整 `1400×820` 窗口。两条路径都先取得从上到下排列的 8 位 RGB，再交给 `writeScreenshotPair()`。PPM 直接写 P6 数据，PNG 用 stb_image_write 无损编码，因此同一对文件的解码像素逐字节一致。PNG 实现只在 [stb_image_write_impl.cpp](../../raytracer/src/stb_image_write_impl.cpp) 展开，构建脚本将它加入 `$ViewerSources`；查看器运行时不调用 Python。
+
+| 触发方式 | 文件命名 |
+|---|---|
+| Save screenshot | `../renders/viewer_screenshot_YYYYMMDD_HHMMSS.ppm` 和同名 `.png`，使用本机时区 |
+| 同秒重复点击或名字已占用 | 共用 `_2`、`_3` 等编号；任一格式已存在都会跳过该名字 |
+| smoke 未指定 `--screenshot` | `../renders/viewer_smoke.ppm` 和 `viewer_smoke.png`，不附加时间戳 |
+| `--screenshot xxx.ppm` 或 `xxx.png` | 保留显式路径，同时输出同 stem 的另一格式，重复执行覆盖该文件对 |
+
+输出目录需要已存在；写盘失败时会输出具体路径，smoke 返回非零退出码。PPM 仍保留给 `verify.py phase5` 检查；自动生成的 PNG 可直接查看。以下命令从 `raytracer` 运行：
+
+```powershell
+.\build\viewer.exe --smoke --frames 3
+.\build\viewer.exe --async-smoke --screenshot build\async.png
+.\build\viewer.exe --drag-smoke --screenshot build\drag.ppm
+```
 
 ### 自适应采样与几何引导降噪
 
@@ -98,7 +118,7 @@ $graphicsPython = Get-Command python -All | Where-Object {
     $LASTEXITCODE -eq 0
 } | Select-Object -First 1 -ExpandProperty Source
 if (-not $graphicsPython) { throw "Python with NumPy and Pillow is required" }
-& $graphicsPython scripts\verify.py png '..\renders\final\*.ppm' ..\renders\viewer_smoke.ppm
+& $graphicsPython scripts\verify.py png '..\renders\final\*.ppm'
 & $graphicsPython scripts\make_contact_sheet.py
 & $graphicsPython scripts\verify.py phase5
 ```

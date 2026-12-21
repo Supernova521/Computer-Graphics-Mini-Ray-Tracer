@@ -18,7 +18,7 @@
 //  构建（见 scripts/build.ps1 -Viewer）
 //      g++ -std=c++17 -O2 -fno-tree-vectorize -Iinclude -Ithird_party
 //          -Ithird_party/imgui -Ithird_party/imgui/backends
-//          src/viewer_main.cpp src/stb_image_impl.cpp
+//          src/viewer_main.cpp src/stb_image_impl.cpp src/stb_image_write_impl.cpp
 //          third_party/imgui/imgui.cpp ...
 //          third_party/lib/glfw3.dll third_party/lib/glew32.dll
 //          -lopengl32 -lgdi32 -o build/viewer.exe
@@ -37,13 +37,17 @@
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
+#include "stb_image_write.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <string>
@@ -60,7 +64,7 @@ struct Options {
   bool dragSmoke = false;
   bool hidden = false;        // 隐藏窗口
   int frames = 8;             // smoke 模式帧数
-  std::string screenshot;     // 截图输出（PPM）
+  std::string screenshot;     // 截图路径（同 stem 同时输出 PPM 和 PNG）
 };
 
 Options g_options;
@@ -87,6 +91,80 @@ Options parseOptions(int argc, char **argv) {
   return o;
 }
 
+// 两种格式共用已编码的、从上到下排列的 8 位 RGB，避免重复做色调映射。
+std::string screenshotExtension(const std::filesystem::path &path) {
+  std::string extension = path.extension().string();
+  std::transform(extension.begin(), extension.end(), extension.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return extension;
+}
+
+bool writeScreenshotImage(const std::filesystem::path &path, int width, int height,
+                          const std::vector<unsigned char> &rgb) {
+  const std::string extension = screenshotExtension(path);
+  const std::string filename = path.u8string();
+  std::ofstream out(path, std::ios::binary);
+  bool encoded = false;
+  if (out) {
+    if (extension == ".ppm") {
+      out << "P6\n" << width << ' ' << height << "\n255\n";
+      out.write(reinterpret_cast<const char *>(rgb.data()),
+                static_cast<std::streamsize>(rgb.size()));
+      encoded = true;
+    } else if (extension == ".png") {
+      // 回调使用同一条文件流，编码后仍可检查写入和 close 是否成功。
+      encoded = stbi_write_png_to_func(
+          [](void *context, void *data, int size) {
+            static_cast<std::ofstream *>(context)->write(
+                static_cast<const char *>(data), size);
+          },
+          &out, width, height, 3, rgb.data(), static_cast<ptrdiff_t>(width) * 3) != 0;
+    }
+    out.close();
+  }
+  if (!encoded || !out) {
+    std::fprintf(stderr, "failed to save screenshot: %s\n", filename.c_str());
+    return false;
+  }
+  std::printf("saved %s (%dx%d)\n", filename.c_str(), width, height);
+  return true;
+}
+
+bool writeScreenshotPair(const std::filesystem::path &requested, int width, int height,
+                         const std::vector<unsigned char> &rgb) {
+  const std::string extension = screenshotExtension(requested);
+  if (extension != ".ppm" && extension != ".png") {
+    std::fprintf(stderr, "screenshot path must end with .ppm or .png: %s\n",
+                 requested.u8string().c_str());
+    return false;
+  }
+  if (width <= 0 || height <= 0 ||
+      rgb.size() != static_cast<size_t>(width) * height * 3) {
+    std::fprintf(stderr, "invalid screenshot pixels (%dx%d)\n", width, height);
+    return false;
+  }
+  auto companion = requested;
+  companion.replace_extension(extension == ".ppm" ? ".png" : ".ppm");
+  const bool first = writeScreenshotImage(requested, width, height, rgb);
+  const bool second = writeScreenshotImage(companion, width, height, rgb);
+  return first && second;
+}
+
+std::filesystem::path timestampedScreenshotPath(std::time_t now) {
+  const std::tm local = *std::localtime(&now);
+  char timestamp[32];
+  std::strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", &local);
+  const std::string stem = std::string("viewer_screenshot_") + timestamp;
+  for (unsigned suffix = 1;; ++suffix) {
+    const std::string name = stem + (suffix == 1 ? "" : "_" + std::to_string(suffix));
+    auto ppm = std::filesystem::path("../renders") / (name + ".ppm");
+    auto png = ppm;
+    png.replace_extension(".png");
+    // 任一格式已存在就换下一个编号，保护不完整的旧文件对。
+    if (!std::filesystem::exists(ppm) && !std::filesystem::exists(png)) return ppm;
+  }
+}
+
 // ---------------------------------------------------------------------------
 //  Viewer：窗口、场景、渐进缓冲与 ImGui 状态
 // ---------------------------------------------------------------------------
@@ -96,7 +174,7 @@ class Viewer {
 
   bool initialize();
   void shutdown();
-  void run();
+  int run();
 
  private:
   // ---- 窗口 / OpenGL ----
@@ -558,16 +636,10 @@ void Viewer::saveScreenshot(const std::string &path) {
   if (samples_ <= 0) {
     return;
   }
-  std::ofstream out(path, std::ios::binary);
-  out << "P6\n" << accum_.width << ' ' << accum_.height << "\n255\n";
   std::vector<unsigned char> rgb(rgba_.size() / 4 * 3);
   for (size_t i = 0; i < rgba_.size() / 4; ++i)
     std::copy_n(rgba_.data() + 4*i, 3, rgb.data() + 3*i);
-  out.write(reinterpret_cast<const char *>(rgb.data()), rgb.size());
-  if (out) {
-    std::printf("saved %s (%dx%d, %d spp)\n", path.c_str(), accum_.width,
-                accum_.height, samples_);
-  }
+  writeScreenshotPair(path, accum_.width, accum_.height, rgb);
 }
 
 // ---------------------------------------------------------------------------
@@ -731,7 +803,7 @@ void Viewer::drawUI() {
       resetAccumulation();
     }
     if (ImGui::Button("Save screenshot")) {
-      saveScreenshot("../renders/viewer_screenshot.ppm");
+      saveScreenshot(timestampedScreenshotPath(std::time(nullptr)).string());
     }
 
     ImGui::Spacing();
@@ -751,7 +823,7 @@ void Viewer::drawUI() {
 // ---------------------------------------------------------------------------
 //  主循环
 // ---------------------------------------------------------------------------
-void Viewer::run() {
+int Viewer::run() {
   int frame = 0;
   const double started = glfwGetTime();
   double released = 0.0;
@@ -810,7 +882,7 @@ void Viewer::run() {
       if ((!g_options.dragSmoke || released != 0.0) && frame >= g_options.frames &&
           (!g_options.asyncSmoke ||
            (finishedAtFrameStart && samples_ >= targetSpp_ && !backgroundPassPending_))) {
-        // 从默认帧缓冲读取 RGBA，并翻转成 PPM 的自上而下行序。
+        // 从默认帧缓冲读取 RGBA，翻成自上而下的 RGB，供两个编码器共用。
         std::vector<unsigned char> pixels(
             static_cast<size_t>(fbW) * fbH * 3);
         std::vector<unsigned char> raw(static_cast<size_t>(fbW) * fbH * 4);
@@ -828,13 +900,7 @@ void Viewer::run() {
         const std::string path = g_options.screenshot.empty()
                                      ? "../renders/viewer_smoke.ppm"
                                      : g_options.screenshot;
-        std::ofstream out(path, std::ios::binary);
-        out << "P6\n" << fbW << " " << fbH << "\n255\n";
-        out.write(reinterpret_cast<const char *>(pixels.data()),
-                  static_cast<std::streamsize>(pixels.size()));
-        std::printf("viewer smoke screenshot: %s (%dx%d)\n", path.c_str(),
-                    fbW, fbH);
-        break;
+        return writeScreenshotPair(path, fbW, fbH, pixels) ? 0 : 1;
       }
     }
     if (g_options.smoke) {
@@ -843,6 +909,7 @@ void Viewer::run() {
       glfwSwapBuffers(window_);
     }
   }
+  return 0;
 }
 
 void Viewer::shutdown() {
@@ -871,7 +938,7 @@ int main(int argc, char **argv) {
   if (!viewer.initialize()) {
     return 1;
   }
-  viewer.run();
+  const int result = viewer.run();
   viewer.shutdown();
-  return 0;
+  return result;
 }

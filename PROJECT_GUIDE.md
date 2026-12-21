@@ -19,6 +19,7 @@
 | 矩形面光与软阴影 | 均匀抽取 `M` 个灯面点，计算 BRDF、几何权重与可见性后求平均。灯面尺寸会改变半影宽度，修改面积时按代码中的功率约定重新标定辐亮度。 | `RectLight::samplePoint()`、`setTotalPower()`、`shadeSurface()`。[light.h](raytracer/include/rt/light.h) · [integrator.h](raytracer/include/rt/integrator.h) |
 | 蒙特卡洛采样与输出 | 像素内随机抖动、灯面随机采样，按种子和像素/样本号复现。`spp` 是每个像素的样本数，`M` 是每次面光直接照明采样的灯面点数。Film 在线性 RGB 中累积，保存线性 PFM 或显示用 PPM。 | `Rng::forPixelSample()`、`renderImage()`、`renderImageRows()`、`Film::savePFM()`、`savePPM()`。[sampling.h](raytracer/include/rt/sampling.h) · [integrator.h](raytracer/include/rt/integrator.h) · [film.h](raytracer/include/rt/film.h) |
 | 离线渲染与交互展台 | 离线程序整图渲染并写文件。展台在后台逐轮渲染，主线程将 `RGBA8` 上传到 OpenGL 纹理，由 ImGui 绘制图像和控件。 | [main.cpp](raytracer/src/main.cpp) · [viewer_main.cpp](raytracer/src/viewer_main.cpp) |
+| 查看器截图 | 同一份显示用 8 位 RGB 同时写出 PPM 和 PNG。按钮截图使用本机时间戳和重名编号，smoke 默认保留固定文件名。 | `writeScreenshotPair()`、`timestampedScreenshotPath()`。[viewer_main.cpp](raytracer/src/viewer_main.cpp) · [stb_image_write_impl.cpp](raytracer/src/stb_image_write_impl.cpp) |
 | 验收与复现 | C++ 自检、Python 图像验收、五阶段复现脚本、最终六组对照及计时表。 | [rt_selftest.cpp](raytracer/tests/rt_selftest.cpp) · [verify.py](raytracer/scripts/verify.py) · [run_final.ps1](raytracer/scripts/run_final.ps1) |
 
 按实现顺序阅读可从[十二步源码导读](docs/walkthrough/00-start.md)进入。展台从 `Viewer::run()` 调用 `renderInteractiveFrame()` 处理交互，同步 smoke 使用 `renderOnePass()`。
@@ -44,7 +45,7 @@
 
 ## 在 Windows 上运行
 
-打开 PowerShell，进入本文所在的 `project` 目录。构建脚本使用 PATH 中的 MSYS2/MinGW `g++` 和 C++17。GLM、GLFW、GLEW、ImGui、Assimp、stb_image 随项目提供。OpenGL 3.3 用于展台，Python 的 NumPy 与 Pillow 用于图像转换和验收。[README.md](README.md) · [构建脚本](raytracer/scripts/build.ps1)
+打开 PowerShell，进入本文所在的 `project` 目录。构建脚本使用 PATH 中的 MSYS2/MinGW `g++` 和 C++17。GLM、GLFW、GLEW、ImGui、Assimp、stb_image 和 stb_image_write 随项目提供。OpenGL 3.3 用于展台，Python 的 NumPy 与 Pillow 用于图像转换和验收。[README.md](README.md) · [构建脚本](raytracer/scripts/build.ps1)
 
 ### 构建并打开交互展台
 
@@ -58,6 +59,19 @@ Pop-Location
 ~~~
 
 普通构建可省略 `-Viewer`，得到离线渲染程序和自检。`-Viewer` 另外生成展台，并将 GLFW 与 GLEW 的 DLL 放进 `build`。从 `raytracer` 启动程序可解析 `assets` 的相对路径。窗口图像上按左键拖动相机，滚轮缩放。右侧面板可调镜面、IOR、粗糙度、面灯和尺寸、M、HDR 朝向、spp、分辨率、BVH 和曝光，也能重置相机/采样和保存截图。[展台入口](raytracer/src/viewer_main.cpp)
+
+### 查看器截图
+
+**Save screenshot** 保存当前显示分支的渲染图，不包含面板；一次点击生成 `../renders/viewer_screenshot_YYYYMMDD_HHMMSS.ppm` 和同名 `.png`。时间戳使用本机时区，且两份文件共用一次命名。同秒重名时从 `_2` 起递增，只要 PPM 或 PNG 任一文件已存在就避开该名字。
+
+smoke 保存含面板的完整窗口，默认尺寸 `1400×820`。命令行默认路径为 `../renders/viewer_smoke.ppm`，同时输出 `viewer_smoke.png`，保持固定名称供 `verify.py phase5` 读取。显式指定 `.ppm` 或 `.png` 时，保留指定路径并输出同 stem 的另一格式；重复执行会覆盖该文件对。两种格式使用同一份 8 位 RGB 数据，PNG 编码由 C++ 内置的 stb_image_write 完成，查看器运行时无需 Python。
+
+以下命令从 `raytracer` 执行，均自动生成一对文件：
+
+~~~powershell
+.\build\viewer.exe --smoke --frames 3
+.\build\viewer.exe --async-smoke --screenshot build\preview.png
+~~~
 
 ### 离线出图、HDR 与性能基准
 
@@ -103,7 +117,7 @@ if (-not $graphicsPython) { throw "Python with NumPy and Pillow is required" }
 
 .\build\viewer.exe --smoke --hidden --frames 3 --screenshot ..\renders\viewer_smoke.ppm
 & $graphicsPython scripts\verify.py png ..\renders\demo_night.ppm
-& $graphicsPython scripts\verify.py png '..\renders\final\*.ppm' ..\renders\viewer_smoke.ppm
+& $graphicsPython scripts\verify.py png '..\renders\final\*.ppm'
 & $graphicsPython scripts\make_contact_sheet.py
 foreach ($phase in 1..5) { & $graphicsPython scripts\verify.py "phase$phase" }
 ~~~

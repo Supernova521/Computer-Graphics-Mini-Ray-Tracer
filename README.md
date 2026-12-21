@@ -51,6 +51,7 @@ powershell -ExecutionPolicy Bypass -File raytracer\scripts\run_final.ps1
 # 5. 交互展台（构建时会把 GLFW、GLEW 的 DLL 复制到 build\）
 powershell -ExecutionPolicy Bypass -File raytracer\scripts\build.ps1 -Viewer
 Push-Location raytracer
+# 自动生成 viewer_smoke.ppm 和同名 PNG。
 .\build\viewer.exe --smoke --hidden --frames 3 --screenshot ..\renders\viewer_smoke.ppm
 Pop-Location
 
@@ -68,10 +69,14 @@ if (-not $graphicsPython) { throw "Python with NumPy and Pillow is required" }
 & $graphicsPython scripts\verify.py png ..\renders\demo.ppm
 
 # 7. 单项验证
-& $graphicsPython scripts\verify.py png '..\renders\final\*.ppm' ..\renders\viewer_smoke.ppm
+& $graphicsPython scripts\verify.py png '..\renders\final\*.ppm'
 & $graphicsPython scripts\make_contact_sheet.py
 & $graphicsPython scripts\verify.py phase5
 ```
+
+查看器截图会同时保存 **PPM 和 PNG**，两份文件使用相同的 8 位 RGB 像素，PNG 可直接打开，PPM 保留用于验收。截图由查看器内置编码器写出，运行时无需 Python 或 Pillow。
+
+交互面板的 **Save screenshot** 保存当前渲染图，文件名为 `renders/viewer_screenshot_YYYYMMDD_HHMMSS.ppm` 和同名 `.png`，时间使用本机时区。同秒重复保存会追加 `_2`、`_3` 等编号；任一格式已存在都会避开该名字。smoke 截取含面板的整个窗口，默认仍写 `renders/viewer_smoke.ppm`，并额外生成 `viewer_smoke.png`。`--screenshot xxx.ppm` 或 `xxx.png` 保留指定路径，同时写出同 stem 的另一格式；命令行截图不追加时间戳，重复运行会覆盖指定文件对。
 
 > Windows PowerShell 默认禁止运行未签名 `.ps1`，因此使用 `-ExecutionPolicy Bypass -File`；脚本统一保存为 UTF-8 with BOM。
 > 主程序可执行文件名为 `build\night_rt.exe`：本机安全策略会删除名为 `raytracer.exe` 的 `-O2` 产物，改用该名字并在构建脚本中固定（详见 `docs/progress/05-step-12.md` 第 7 节）。
@@ -108,6 +113,7 @@ project/
 |---|---|---|
 | GLM 0.9.8.5 | `raytracer/third_party/glm` | `-Ithird_party` |
 | stb_image.h | `raytracer/third_party/stb_image.h` | HDR 解码 |
+| stb_image_write.h v1.19 | `raytracer/third_party/stb_image_write.h` | 查看器原生 PNG 截图；单独的 `stb_image_write_impl.cpp` 实现单元 |
 | studio_small_01_1k.hdr（1024×512） | `raytracer/assets/studio_small_01_1k.hdr` | 环境贴图 |
 | Hand.fbx（17,448 三角形） | `raytracer/assets/Hand.fbx` | 已导出为 `assets/hand_static.mesh`；需要重导时用 `-All` |
 | assimp.dll | `raytracer/third_party/lib/assimp.dll` | 仅 `build.ps1 -All` 构建导出工具 |

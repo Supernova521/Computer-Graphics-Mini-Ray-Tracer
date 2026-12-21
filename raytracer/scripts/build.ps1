@@ -103,6 +103,7 @@ try {
         $ViewerSources = @(
             "src\viewer_main.cpp",
             "src\stb_image_impl.cpp",
+            "src\stb_image_write_impl.cpp",
             (Join-Path $ImguiRoot "imgui.cpp"),
             (Join-Path $ImguiRoot "imgui_draw.cpp"),
             (Join-Path $ImguiRoot "imgui_tables.cpp"),
